@@ -1,0 +1,272 @@
+//! Owned nonblocking sockets and epoll, without libc or an allocator.
+
+use core::{mem::size_of, ptr};
+use linux::definitions::*;
+use linux::system_calls as sys;
+pub use linux::{Errno, FileDescriptor};
+
+/// Architecture-correct epoll event layout supplied by liblinux.
+pub use linux::definitions::epoll_event as Event;
+
+struct Descriptor(FileDescriptor);
+
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: this descriptor is exclusively owned, never duplicated or
+        // transferred. Linux releases it even if close reports EINTR; do not retry.
+        let _ = unsafe { sys::close(self.0) };
+    }
+}
+
+/// An owned, nonblocking IPv4 TCP socket. Dropping it closes the descriptor.
+pub struct TcpSocket {
+    fd: Descriptor,
+    connected: bool,
+}
+
+impl TcpSocket {
+    /// Start a connection. Pending connections need an epoll readiness event
+    /// followed by `finish_connect` before data can be forwarded.
+    pub fn connect(address: [u8; 4], port: u16) -> Result<Self, Errno> {
+        let fd = Descriptor(sys::socket(
+            AF_INET,
+            SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+        )?);
+
+        // liblinux does not yet define sockaddr_in. Linux UAPI linux/in.h:
+        // native-endian family, network-endian port/address, eight padding bytes.
+        #[repr(C, align(4))]
+        struct Address([u8; 16]);
+        let mut addr = Address([0; 16]);
+        addr.0[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        addr.0[2..4].copy_from_slice(&port.to_be_bytes());
+        addr.0[4..8].copy_from_slice(&address);
+
+        // SAFETY: addr contains a fully initialized Linux IPv4 socket address
+        // and remains readable for the call. fd is open and owned here.
+        let connected = match unsafe { sys::connect(fd.0, addr.0.as_ptr(), 16) } {
+            Ok(()) => true,
+            Err(Errno::EINPROGRESS | Errno::EINTR) => false,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { fd, connected })
+    }
+
+    /// Borrow the descriptor for readiness registration; ownership stays here.
+    pub fn descriptor(&self) -> FileDescriptor {
+        self.fd.0
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Complete a pending connect after epoll reports OUT, ERR, or HUP.
+    /// SO_ERROR == 0 alone, before readiness, does not prove connection success.
+    pub fn finish_connect(&mut self) -> Result<(), Errno> {
+        if self.connected {
+            return Ok(());
+        }
+        let mut error = 0i32;
+        let mut len = size_of::<i32>() as i32;
+        // SAFETY: both output pointers refer to initialized, writable values
+        // whose sizes and lifetimes cover the complete synchronous system call.
+        unsafe {
+            sys::getsockopt(
+                self.fd.0,
+                SOL_SOCKET,
+                SO_ERROR,
+                ptr::from_mut(&mut error).cast(),
+                &mut len,
+            )?;
+        }
+        if len != size_of::<i32>() as i32 || !(0..=4095).contains(&error) {
+            return Err(Errno::EIO);
+        }
+        if error != 0 {
+            return Err(Errno::from_number(error as u16));
+        }
+        self.connected = true;
+        Ok(())
+    }
+
+    /// Send once. Short sends, EAGAIN and EINTR leave the unsent bytes with the
+    /// caller. MSG_NOSIGNAL prevents a closed peer from terminating the backend.
+    pub fn send(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        // SAFETY: bytes remains readable for its length; the connected socket
+        // needs no destination address. The descriptor stays owned by self.
+        unsafe {
+            sys::sendto(
+                self.fd.0,
+                bytes.as_ptr(),
+                bytes.len(),
+                MSG_NOSIGNAL | MSG_DONTWAIT,
+                ptr::null(),
+                0,
+            )
+        }
+    }
+
+    /// Receive once. Zero means EOF; an empty destination is rejected so it
+    /// cannot be confused with EOF. EAGAIN and EINTR consume no bytes.
+    pub fn receive(&mut self, bytes: &mut [u8]) -> Result<usize, Errno> {
+        if bytes.is_empty() {
+            return Err(Errno::EINVAL);
+        }
+        // SAFETY: bytes is writable for the advertised length. Null address
+        // pointers discard peer metadata, with no additional writable storage.
+        unsafe {
+            sys::recvfrom(
+                self.fd.0,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                MSG_DONTWAIT,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    /// Send FIN after all guest bytes have been accepted, retaining reception.
+    pub fn shutdown_write(&mut self) -> Result<(), Errno> {
+        sys::shutdown(self.fd.0, SHUT_WR)
+    }
+}
+
+/// Level-triggered epoll interest set, with caller-owned event storage.
+pub struct Poller(Descriptor);
+
+impl Poller {
+    pub fn new() -> Result<Self, Errno> {
+        Ok(Self(Descriptor(sys::epoll_create1(EPOLL_CLOEXEC)?)))
+    }
+
+    /// Register a borrowed descriptor and an opaque caller-chosen token.
+    pub fn add(&self, fd: FileDescriptor, token: u64, events: u32) -> Result<(), Errno> {
+        let event = Event {
+            events,
+            data: token,
+        };
+        // SAFETY: event remains initialized and readable for the entire call.
+        unsafe { sys::epoll_ctl(self.0.0, EPOLL_CTL_ADD, fd, &event) }
+    }
+
+    pub fn modify(&self, fd: FileDescriptor, token: u64, events: u32) -> Result<(), Errno> {
+        let event = Event {
+            events,
+            data: token,
+        };
+        // SAFETY: event remains initialized and readable for the entire call.
+        unsafe { sys::epoll_ctl(self.0.0, EPOLL_CTL_MOD, fd, &event) }
+    }
+
+    pub fn remove(&self, fd: FileDescriptor) -> Result<(), Errno> {
+        // SAFETY: EPOLL_CTL_DEL ignores the event pointer.
+        unsafe { sys::epoll_ctl(self.0.0, EPOLL_CTL_DEL, fd, ptr::null()) }
+    }
+
+    /// Return up to events.len() ready descriptors. A zero timeout never blocks;
+    /// EINTR is returned so the caller can recompute its timer deadline.
+    pub fn wait(&self, events: &mut [Event], timeout_ms: i32) -> Result<usize, Errno> {
+        let count = i32::try_from(events.len()).map_err(|_| Errno::EINVAL)?;
+        if count == 0 {
+            return Err(Errno::EINVAL);
+        }
+        // SAFETY: events is correctly aligned writable storage for count kernel
+        // events. A null signal mask leaves the process signal mask unchanged.
+        unsafe {
+            sys::epoll_pwait(
+                self.0.0,
+                events.as_mut_ptr(),
+                count,
+                timeout_ms,
+                ptr::null(),
+                0,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+    use std::time::Duration;
+
+    fn connected() -> (TcpSocket, std::net::TcpStream, Poller) {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client =
+            TcpSocket::connect([127, 0, 0, 1], listener.local_addr().unwrap().port()).unwrap();
+        let poller = Poller::new().unwrap();
+        poller
+            .add(client.descriptor(), 42, EPOLLIN | EPOLLOUT)
+            .unwrap();
+        let mut events = [Event { events: 0, data: 0 }];
+        assert_eq!(poller.wait(&mut events, 1000), Ok(1));
+        let token = events[0].data;
+        assert_eq!(token, 42);
+        client.finish_connect().unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        server
+            .set_write_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        (client, server, poller)
+    }
+
+    #[test]
+    fn nonblocking_io_and_half_close_use_real_tcp() {
+        let (mut client, mut server, poller) = connected();
+        let mut bytes = [0; 4];
+        assert_eq!(client.receive(&mut bytes), Err(Errno::EAGAIN));
+        assert_eq!(client.receive(&mut []), Err(Errno::EINVAL));
+        assert_eq!(client.send(b"ping"), Ok(4));
+        client.shutdown_write().unwrap();
+        server.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"ping");
+        assert_eq!(server.read(&mut bytes).unwrap(), 0);
+        server.write_all(b"pong").unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        poller.modify(client.descriptor(), 43, EPOLLIN).unwrap();
+        let mut events = [Event { events: 0, data: 0 }];
+        assert_eq!(poller.wait(&mut events, 1000), Ok(1));
+        assert_eq!(client.receive(&mut bytes), Ok(4));
+        assert_eq!(&bytes, b"pong");
+        assert_eq!(poller.wait(&mut events, 1000), Ok(1));
+        assert_eq!(client.receive(&mut bytes), Ok(0));
+        assert_eq!(client.send(b"x"), Err(Errno::EPIPE));
+        poller.remove(client.descriptor()).unwrap();
+        assert_eq!(poller.wait(&mut events, 0), Ok(0));
+    }
+
+    #[test]
+    fn refused_connect_is_not_reported_as_success() {
+        // Shutting down a listener stops accepting without releasing its port.
+        let reserved = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        use std::os::fd::AsRawFd;
+        sys::shutdown(reserved.as_raw_fd(), SHUT_RD).unwrap();
+        let mut client = match TcpSocket::connect([127, 0, 0, 1], port) {
+            Err(Errno::ECONNREFUSED) => return,
+            Ok(client) => client,
+            Err(error) => panic!("unexpected connect error: {error:?}"),
+        };
+        let poller = Poller::new().unwrap();
+        poller.add(client.descriptor(), 0, EPOLLOUT).unwrap();
+        let mut events = [Event { events: 0, data: 0 }];
+        assert_eq!(poller.wait(&mut events, 1000), Ok(1));
+        assert_eq!(client.finish_connect(), Err(Errno::ECONNREFUSED));
+        assert!(!client.is_connected());
+    }
+
+    #[test]
+    fn dropping_a_socket_closes_the_peer() {
+        let (client, mut server, _poller) = connected();
+        drop(client);
+        assert_eq!(server.read(&mut [0; 1]).unwrap(), 0);
+    }
+}

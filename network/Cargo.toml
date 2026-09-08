@@ -1,3 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["core"]
+members = ["core", "linux"]
+
+[workspace.dependencies]
+smoltcp = { version = "=0.13.1", default-features = false, features = [
+    "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"
+] }

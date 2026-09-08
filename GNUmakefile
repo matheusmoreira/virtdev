@@ -100,7 +100,7 @@ check: $(compiled_helpers)
 		shellcheck "$${script}"; \
 	done
 	bash tests/run
-	cargo fmt --manifest-path network/Cargo.toml --all -- --check
+	cargo fmt --manifest-path network/Cargo.toml -p network -p network-linux -- --check
 	cargo build --manifest-path network/Cargo.toml --workspace --locked --offline
 	cargo test --manifest-path network/Cargo.toml --all-targets --locked --offline
 

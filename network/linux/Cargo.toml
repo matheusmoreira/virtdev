@@ -1,0 +1,10 @@
+[package]
+name = "network-linux"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+linux = { package = "liblinux", path = "../../../liblinux" }
+network = { path = "../core" }
+smoltcp.workspace = true

@@ -1,28 +1,35 @@
 # network — dependency supply-chain audit & lock
 
 virtdev exists to contain supply-chain attacks against the code it runs. The
-egress network stack must not become a supply-chain hole in that defense. Every
-third-party crate is therefore **audited, vendored into this repo, pinned by
-exact version + SHA-256 checksum, and built offline** — the build can never
-silently fetch or substitute code.
+egress network stack must not become a supply-chain hole in that defense. The
+registry dependencies below are **audited, vendored into this repo, pinned by
+exact version + SHA-256 checksum, and built offline**.
+
+The in-development `network-linux` crate additionally uses **the local sibling
+`../liblinux` checkout** (package `liblinux`, imported as `linux`). This is an
+explicit development dependency: Cargo.lock records its version but does not
+pin or checksum its source, and edits in that checkout affect the next build.
+It has not been included in this audit or vendored. Development initially uses
+liblinux 0.3.0 at `f3ab3491032da9355a130b06263521c5164b9784`. Reproducible packaging
+and review of this dependency remain necessary before the backend is deployed.
 
 **Audited:** 2026-07-19 · **Toolchain:** Arch `rust` 1.97.0 (system-signed —
 one trust root with the rest of virtdev's runtime: qemu, nftables, …).
 
 ## Policy (how the lock is enforced)
 
-- `core/Cargo.toml` (crate `network`) pins `smoltcp = "=0.13.1"` (exact) with
+- The workspace `Cargo.toml` pins `smoltcp = "=0.13.1"` (exact) with
   `default-features = false`; every transitive version is frozen in `Cargo.lock`
   with a SHA-256 checksum.
 - The repository-root `.cargo/config.toml` redirects the crates-io registry to
   `network/vendor` and sets `net.offline = true`. It applies both from the
   repository root and from `network/`.
-- Verified reproducible offline: `cargo build --manifest-path
+- The vendored registry graph was verified reproducible offline: `cargo build --manifest-path
   network/Cargo.toml --locked --offline` and the matching `cargo test` command.
 - **Changing a dependency requires a conscious re-audit:** bump the pin, run
   `cargo vendor`, audit the new/changed source, and update this file.
 
-## The dependency tree (8 crates, all pure-compute, `no_std`)
+## The audited registry dependency tree (8 crates, all pure-compute, `no_std`)
 
     network
     └── smoltcp 0.13.1

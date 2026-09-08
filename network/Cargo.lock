@@ -40,6 +40,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "liblinux"
+version = "0.3.0"
+
+[[package]]
 name = "managed"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -49,6 +53,15 @@ checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 name = "network"
 version = "0.0.0"
 dependencies = [
+ "smoltcp",
+]
+
+[[package]]
+name = "network-linux"
+version = "0.0.0"
+dependencies = [
+ "liblinux",
+ "network",
  "smoltcp",
 ]
 
