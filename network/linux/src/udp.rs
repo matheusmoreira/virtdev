@@ -1,6 +1,7 @@
 //! Fixed UDP peer pool, one fragment assembly and one retained reply per VM.
 use crate::io::{Errno, FileDescriptor, Poller, UdpSocket};
 use linux::definitions::EPOLLIN;
+use network::stack::error::{Failure, UdpError};
 use network::stack::{
     FlowKey,
     datagram::{self, Assembly, Output},
@@ -17,6 +18,7 @@ struct Flow {
     socket: UdpSocket,
     deadline: Instant,
     watched: bool,
+    quote: [u8; 8],
 }
 
 pub struct UdpProxy<const FLOWS: usize> {
@@ -26,6 +28,7 @@ pub struct UdpProxy<const FLOWS: usize> {
     poller: Poller,
     cursor: usize,
     pub dropped: u64,
+    error: Option<UdpError>,
 }
 
 impl<const FLOWS: usize> UdpProxy<FLOWS> {
@@ -40,6 +43,7 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
             poller: Poller::new()?,
             cursor: 0,
             dropped: 0,
+            error: None,
         })
     }
     pub fn descriptor(&self) -> FileDescriptor {
@@ -122,13 +126,23 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
                 socket,
                 deadline: now + Duration::from_secs(60),
                 watched: false,
+                quote: data[..8].try_into().unwrap(),
             });
             index
         };
         let flow = self.flows[index].as_mut().unwrap();
         // One atomic send attempt. Congestion loses a complete datagram, as on
         // any bounded UDP network; never retain or send only its prefix.
-        if flow.socket.send(&data[8..]).is_err() {
+        flow.quote.copy_from_slice(&data[..8]);
+        if let Err(error) = flow.socket.send(&data[8..]) {
+            if let Some(failure) = failure(error, &flow.socket, flow.key.dst_addr) {
+                self.error = Some(UdpError {
+                    key,
+                    mac: flow.mac,
+                    udp: flow.quote,
+                    failure,
+                });
+            }
             self.dropped = self.dropped.saturating_add(1);
             Some(IngestOutcome::Denied(key))
         } else {
@@ -159,11 +173,28 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
                         self.dropped = self.dropped.saturating_add(1);
                     }
                     Err(Errno::EAGAIN | Errno::EINTR) => {}
-                    Err(_) => {
+                    Err(error) => {
+                        if let Some(failure) = failure(error, &flow.socket, flow.key.dst_addr) {
+                            self.error = Some(UdpError {
+                                key: flow.key,
+                                mac: flow.mac,
+                                udp: flow.quote,
+                                failure,
+                            });
+                        }
                         self.dropped = self.dropped.saturating_add(1);
                         self.flows[index] = None;
                     }
                 }
+            }
+        }
+        if stack.outbound().is_none() {
+            if let Some(error) = self.error.take() {
+                let mut frame = [0; 1514];
+                let len = error.emit(&mut frame);
+                stack
+                    .queue_outbound(&frame[..len])
+                    .map_err(|_| Errno::EIO)?;
             }
         }
         if stack.outbound().is_none() {
@@ -190,5 +221,21 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
             }
         }
         Ok(())
+    }
+}
+
+fn failure(
+    error: Errno,
+    socket: &UdpSocket,
+    destination: smoltcp::wire::IpAddress,
+) -> Option<Failure> {
+    match error {
+        Errno::ECONNREFUSED => Some(Failure::Port),
+        Errno::ENETUNREACH | Errno::EHOSTUNREACH | Errno::ENETDOWN => Some(Failure::Unreachable),
+        Errno::EMSGSIZE => socket
+            .mtu(network::filter::host_destination(destination))
+            .ok()
+            .map(Failure::TooBig),
+        _ => None,
     }
 }

@@ -5,6 +5,7 @@
 //! primitives. Host-socket flow management lives in the `network-linux` crate.
 
 pub mod datagram;
+pub mod error;
 pub mod frame;
 
 mod device;
@@ -16,4 +17,4 @@ pub mod netstack;
 mod inspect;
 
 pub use device::LoadError;
-pub use inspect::{FlowKey, Protocol};
+pub use inspect::{guest_ipv6, FlowKey, Protocol};

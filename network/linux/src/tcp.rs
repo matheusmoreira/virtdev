@@ -76,7 +76,8 @@ pub struct TcpProxy<'a, const FLOWS: usize> {
     ssh: Option<TcpListener>,
     ssh_port: u16,
     udp: Option<&'a mut crate::udp::UdpProxy<FLOWS>>,
-    udp_first: bool,
+    protocol_turn: u8,
+    ping: Option<&'a mut crate::icmp::PingProxy<FLOWS>>,
 }
 
 impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
@@ -121,7 +122,8 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             ssh: None,
             ssh_port: 49152,
             udp: None,
-            udp_first: false,
+            protocol_turn: 0,
+            ping: None,
         })
     }
 
@@ -132,6 +134,19 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         self.poller
             .add(udp.descriptor(), FLOWS as u64 + 1, EPOLLIN)?;
         self.udp = Some(udp);
+        Ok(())
+    }
+
+    pub fn enable_ping(
+        &mut self,
+        ping: &'a mut crate::icmp::PingProxy<FLOWS>,
+    ) -> Result<(), Errno> {
+        if self.ping.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        self.poller
+            .add(ping.descriptor(), FLOWS as u64 + 3, EPOLLIN)?;
+        self.ping = Some(ping);
         Ok(())
     }
 
@@ -168,6 +183,11 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         }
         if let Some(udp) = &mut self.udp {
             if let Some(outcome) = udp.ingest(now, frame, &mut admit) {
+                return Ok(outcome);
+            }
+        }
+        if let Some(ping) = &mut self.ping {
+            if let Some(outcome) = ping.ingest(now, frame, &mut admit) {
                 return Ok(outcome);
             }
         }
@@ -276,6 +296,7 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             .filter_map(|s| s.flow.as_ref().map(|f| f.deadline))
             .chain(stack_deadline)
             .chain(self.udp.as_ref().and_then(|udp| udp.deadline()))
+            .chain(self.ping.as_ref().and_then(|ping| ping.deadline()))
             .min()
     }
 
@@ -283,8 +304,13 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
     /// epoll failures are returned; per-connection errors reset and reclaim only
     /// that connection. Call again on readiness, a new guest frame or poll_at.
     pub fn poll(&mut self, now: Instant) -> Result<(), Errno> {
-        self.udp_first = !self.udp_first;
-        if self.udp_first {
+        self.protocol_turn = (self.protocol_turn + 1) % 3;
+        if self.protocol_turn == 1 {
+            if let Some(ping) = &mut self.ping {
+                ping.poll(now, &mut self.stack)?;
+            }
+        }
+        if self.protocol_turn == 2 {
             if let Some(udp) = &mut self.udp {
                 udp.poll(now, &mut self.stack)?;
             }
@@ -337,6 +363,9 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         }
         self.stack.poll(now, &mut self.sockets);
         self.observe_guest_states();
+        if let Some(ping) = &mut self.ping {
+            ping.poll(now, &mut self.stack)?;
+        }
         if let Some(udp) = &mut self.udp {
             udp.poll(now, &mut self.stack)?;
         }

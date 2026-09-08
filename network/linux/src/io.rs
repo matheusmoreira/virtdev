@@ -227,11 +227,29 @@ pub struct UdpSocket(Descriptor);
 
 impl UdpSocket {
     pub fn connect(address: smoltcp::wire::IpAddress, port: u16) -> Result<Self, Errno> {
+        Self::connect_protocol(address, port, 0)
+    }
+
+    /// Linux datagram ping sockets require no raw-socket capability. The host's
+    /// ping_group_range still governs availability; failure remains closed.
+    pub fn ping(address: smoltcp::wire::IpAddress) -> Result<Self, Errno> {
+        let protocol = match address {
+            smoltcp::wire::IpAddress::Ipv4(_) => 1,
+            smoltcp::wire::IpAddress::Ipv6(_) => 58,
+        };
+        Self::connect_protocol(address, 0, protocol)
+    }
+
+    fn connect_protocol(
+        address: smoltcp::wire::IpAddress,
+        port: u16,
+        protocol: i32,
+    ) -> Result<Self, Errno> {
         let (addr, len, family) = inet_address(address, port);
         let fd = Descriptor(sys::socket(
             family,
             SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
-            0,
+            protocol,
         )?);
         // SAFETY: initialized address of the correct family and length.
         unsafe {
@@ -242,6 +260,29 @@ impl UdpSocket {
 
     pub fn descriptor(&self) -> FileDescriptor {
         self.0.0
+    }
+
+    pub fn mtu(&self, address: smoltcp::wire::IpAddress) -> Result<u32, Errno> {
+        let (level, option) = match address {
+            smoltcp::wire::IpAddress::Ipv4(_) => (0, 14), // IPPROTO_IP, IP_MTU
+            smoltcp::wire::IpAddress::Ipv6(_) => (41, 24), // IPPROTO_IPV6, IPV6_MTU
+        };
+        let mut mtu = 0u32;
+        let mut length = 4;
+        // SAFETY: initialized writable u32 and socklen storage, correct UAPI options.
+        unsafe {
+            sys::getsockopt(
+                self.0.0,
+                level,
+                option,
+                ptr::from_mut(&mut mtu).cast(),
+                &mut length,
+            )?;
+        }
+        if length != 4 || mtu == 0 {
+            return Err(Errno::EIO);
+        }
+        Ok(mtu)
     }
 
     pub fn send(&mut self, bytes: &[u8]) -> Result<(), Errno> {

@@ -250,3 +250,66 @@ fn fragments_overlap_expire_and_do_not_open_hosts_early() {
     }
     assert!(proxy.is_empty());
 }
+
+#[test]
+fn admitted_udp_refusal_returns_a_checked_icmp_error_in_both_families() {
+    for v6 in [false, true] {
+        let addr = if v6 { "[::1]:0" } else { "127.0.0.1:0" };
+        let reservation = UdpSocket::bind(addr).unwrap();
+        let port = reservation.local_addr().unwrap().port();
+        drop(reservation);
+        let key = key(v6, port);
+        let mut proxy = UdpProxy::<1>::new().unwrap();
+        let mut stack = NetStack::new(Instant::ZERO);
+        assert_eq!(
+            proxy.ingest(Instant::ZERO, &frames(key, b"refuse")[0], |_| true),
+            Some(IngestOutcome::Queued)
+        );
+        let start = Clock::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(1));
+            proxy.poll(Instant::ZERO, &mut stack).unwrap();
+            if let Some(frame) = stack.outbound() {
+                // The embedded IP length describes the original datagram;
+                // ICMP quotes just its header and first eight transport bytes.
+                // smoltcp's high-level decoder requires a complete embedded IP
+                // packet, so validate this valid truncated quote independently.
+                let (header, quote) = if v6 {
+                    let ip = Ipv6Packet::new_checked(&frame[14..]).unwrap();
+                    let icmp = Icmpv6Packet::new_checked(&frame[54..]).unwrap();
+                    assert!(icmp.verify_checksum(&ip.src_addr(), &ip.dst_addr()));
+                    assert_eq!(
+                        icmp.msg_type(),
+                        smoltcp::wire::Icmpv6Message::DstUnreachable
+                    );
+                    assert_eq!(icmp.msg_code(), 4);
+                    let original = Ipv6Packet::new_unchecked(&frame[62..]);
+                    assert_eq!(IpAddress::Ipv6(original.dst_addr()), key.dst_addr);
+                    (62, 102)
+                } else {
+                    let icmp = Icmpv4Packet::new_checked(&frame[34..]).unwrap();
+                    assert!(icmp.verify_checksum());
+                    assert_eq!(
+                        icmp.msg_type(),
+                        smoltcp::wire::Icmpv4Message::DstUnreachable
+                    );
+                    assert_eq!(icmp.msg_code(), 3);
+                    let original = Ipv4Packet::new_unchecked(&frame[42..]);
+                    assert!(original.verify_checksum());
+                    assert_eq!(IpAddress::Ipv4(original.dst_addr()), key.dst_addr);
+                    (42, 62)
+                };
+                assert!(quote > header);
+                assert_eq!(
+                    u16::from_be_bytes(frame[quote..quote + 2].try_into().unwrap()),
+                    key.src_port
+                );
+                assert_eq!(
+                    u16::from_be_bytes(frame[quote + 2..quote + 4].try_into().unwrap()),
+                    key.dst_port
+                );
+                break;
+            }
+        }
+    }
+}

@@ -177,10 +177,12 @@ fn run(
     let mut monitor = Monitor::new(inspection).map_err(|_| ())?;
     let mut storage = [SocketStorage::EMPTY; FLOWS];
     let mut buffers = [const { TcpBuffers::<BUFFER_SIZE>::new() }; FLOWS];
+    let mut ping = network_linux::icmp::PingProxy::new().map_err(|_| ())?;
     let mut udp = network_linux::udp::UdpProxy::new().map_err(|_| ())?;
     let mut proxy =
         TcpProxy::new(now, &mut storage, &mut buffers, Timeouts::default()).map_err(|_| ())?;
     proxy.enable_udp(&mut udp).map_err(|_| ())?;
+    proxy.enable_ping(&mut ping).map_err(|_| ())?;
     let mut routes = policy
         .as_ref()
         .map(|_| RouteLookup::new())

@@ -38,8 +38,8 @@ This is a development runtime milestone. DHCPv4 and IPv6 router advertisements c
 host SSH ingress works independently of egress admission. TCP and UDP forward
 over IPv4 and IPv6, including bounded UDP fragmentation/reassembly and DNS
 UDP/TCP fallback. Kernel-backed zone classification and custom host-port admission are available
-in the development executable. External ICMP/error translation and installed
-zone-file/lifecycle integration remain outstanding. It does not replace the current
+in the development executable. External echo and UDP unreachable/MTU error translation are implemented.
+Installed zone-file/lifecycle integration remains outstanding. It does not replace the current
 launcher or firewall. See `linux/README.md` for the development interface.
 
 ## Isolation and policy

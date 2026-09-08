@@ -84,6 +84,21 @@ interface, deadlines, backpressure and half-close handling. Replies require the
 complete accepted flow identity and grant no guest-initiated host permission.
 These diagnostics still do not constitute installed launcher readiness.
 
+## Echo and network errors
+
+External ICMP/ICMPv6 echo requests use Linux's unprivileged datagram ping sockets
+under the same zone admission. A fixed pool tracks eight pending sequences per
+flow for ten seconds. Replies preserve the guest identifier, sequence and
+payload; incoming host identifiers never become guest-visible flow identity.
+The host's `ping_group_range` controls availability. Echoes to the local gateway
+stay local. Fragmented external echo requests are currently unsupported.
+
+UDP refusal/unreachable errors produce bounded ICMP errors quoting the original
+addresses, ports and transport header. An `EMSGSIZE` send/receive failure uses
+the kernel socket's MTU for fragmentation-needed or packet-too-big messages.
+Denied flows receive no such destination-state disclosure. TCP uses its stream
+error/close handling and the guest interface's MSS/MTU negotiation.
+
 ## Zone admission
 
 `--zone=none|wan|lan|full` selects the corresponding zone; it is mutually
@@ -264,7 +279,7 @@ verify record rejection, complete PCAP frames, the file size cap and preservatio
 of existing capture files/symlinks. Run them with
 `python3 -B -m unittest discover -s network/tools -p 'test_*.py'`.
 
-Zone policy, external ICMP/error translation,
+Installed zone configuration,
 launcher readiness and backend lifetime integration still need work.
 Dependency pinning and the complete migration gate in `../CONTRACT.md` remain
 for deployment.
