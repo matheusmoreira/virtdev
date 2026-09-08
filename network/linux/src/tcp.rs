@@ -1,0 +1,384 @@
+//! Fixed-capacity guest TCP to host TCP forwarding.
+//!
+//! The caller supplies admission policy, packet transport, monotonic time and
+//! all TCP buffers. No heap or background thread is used. Each poll attempts at
+//! most one send and one receive per connected flow, preserving backpressure.
+
+use linux::definitions::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT};
+use network::stack::netstack::{IngestOutcome, NetStack};
+use network::stack::{LoadError, TcpFlowKey};
+use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
+use smoltcp::socket::tcp;
+use smoltcp::time::{Duration, Instant};
+
+use crate::io::{Errno, Event, FileDescriptor, Poller, TcpSocket};
+
+/// Caller-owned storage for the two directions of one guest TCP connection.
+pub struct TcpBuffers<const SIZE: usize> {
+    rx: [u8; SIZE],
+    tx: [u8; SIZE],
+}
+
+impl<const SIZE: usize> TcpBuffers<SIZE> {
+    pub const fn new() -> Self {
+        Self {
+            rx: [0; SIZE],
+            tx: [0; SIZE],
+        }
+    }
+}
+
+impl<const SIZE: usize> Default for TcpBuffers<SIZE> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Deadlines for completing both handshakes and for a flow making no progress.
+#[derive(Clone, Copy, Debug)]
+pub struct Timeouts {
+    pub connect: Duration,
+    pub idle: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(30),
+            idle: Duration::from_secs(300),
+        }
+    }
+}
+
+struct Flow {
+    key: TcpFlowKey,
+    host: TcpSocket,
+    deadline: Instant,
+    interest: u32,
+    bound: bool,
+    established: bool,
+    read_eof: bool,
+    write_closed: bool,
+}
+
+struct Slot {
+    guest: SocketHandle,
+    flow: Option<Flow>,
+}
+
+/// One guest interface and a fixed pool of independent IPv4/TCP flows.
+pub struct TcpProxy<'a, const FLOWS: usize> {
+    stack: NetStack,
+    sockets: SocketSet<'a>,
+    slots: [Slot; FLOWS],
+    poller: Poller,
+    timeouts: Timeouts,
+}
+
+impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
+    /// Reserve every socket and byte buffer up front. Empty pools/buffers and
+    /// zero timeouts are rejected. The supplied SocketStorage must be empty.
+    pub fn new<const SIZE: usize>(
+        now: Instant,
+        storage: &'a mut [SocketStorage<'a>; FLOWS],
+        buffers: &'a mut [TcpBuffers<SIZE>; FLOWS],
+        timeouts: Timeouts,
+    ) -> Result<Self, Errno> {
+        if FLOWS == 0
+            || SIZE == 0
+            || timeouts.connect.total_millis() == 0
+            || timeouts.idle.total_millis() == 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        let poller = Poller::new()?;
+        let mut sockets = SocketSet::new(&mut storage[..]);
+        if sockets.iter().next().is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let mut buffers = buffers.iter_mut();
+        let slots = core::array::from_fn(|_| {
+            let buffers = buffers.next().expect("one buffer pair per slot");
+            let socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(&mut buffers.rx[..]),
+                tcp::SocketBuffer::new(&mut buffers.tx[..]),
+            );
+            Slot {
+                guest: sockets.add(socket),
+                flow: None,
+            }
+        });
+        Ok(Self {
+            stack: NetStack::new(now),
+            sockets,
+            slots,
+            poller,
+            timeouts,
+        })
+    }
+
+    /// Inspect, admit and process a decoded Ethernet frame. Policy is consulted
+    /// once per complete flow key; retransmitted SYNs reuse the connection.
+    /// A denial, full pool or synchronous host connect error silently drops the SYN.
+    /// Existing flows retain their admission decision until they are reclaimed.
+    ///
+    /// Occupied means the transport must retain this frame and finish sending
+    /// outbound first. Processing each admitted SYN before the next admission
+    /// binds its smoltcp listener to the correct source, even at a shared target.
+    pub fn ingest(
+        &mut self,
+        now: Instant,
+        frame: &[u8],
+        admit: impl FnOnce(&TcpFlowKey) -> bool,
+    ) -> Result<IngestOutcome, LoadError> {
+        if self.stack.outbound().is_some() {
+            return Err(LoadError::Occupied);
+        }
+        let result = self.stack.ingest(frame, |key| {
+            if self
+                .slots
+                .iter()
+                .any(|slot| slot.flow.as_ref().is_some_and(|f| f.key == *key))
+            {
+                return true;
+            }
+            if !admit(key) {
+                return false;
+            }
+            let Some((index, slot)) = self
+                .slots
+                .iter_mut()
+                .enumerate()
+                .find(|(_, s)| s.flow.is_none())
+            else {
+                return false;
+            };
+            let guest = self.sockets.get_mut::<tcp::Socket>(slot.guest);
+            if guest.listen((key.dst_addr, key.dst_port)).is_err() {
+                return false;
+            }
+            let host = match TcpSocket::connect(key.dst_addr.octets(), key.dst_port) {
+                Ok(host) => host,
+                Err(_) => {
+                    guest.abort();
+                    return false;
+                }
+            };
+            let interest = if host.is_connected() { 0 } else { EPOLLOUT };
+            if interest != 0
+                && self
+                    .poller
+                    .add(host.descriptor(), index as u64, interest)
+                    .is_err()
+            {
+                guest.abort();
+                return false;
+            }
+            slot.flow = Some(Flow {
+                key: *key,
+                host,
+                deadline: now + self.timeouts.connect,
+                interest,
+                bound: false,
+                established: false,
+                read_eof: false,
+                write_closed: false,
+            });
+            true
+        })?;
+        self.stack.poll(now, &mut self.sockets);
+        self.observe_guest_states();
+        Ok(result)
+    }
+
+    /// Frame retained until its complete prefix and payload reach QEMU.
+    pub fn outbound(&self) -> Option<&[u8]> {
+        self.stack.outbound()
+    }
+
+    pub fn clear_outbound(&mut self) {
+        self.stack.clear_outbound();
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.iter().filter(|slot| slot.flow.is_some()).count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Watch this borrowed descriptor for readability alongside the QEMU stream.
+    /// A readable epoll descriptor means at least one host socket can progress.
+    pub fn readiness_descriptor(&self) -> FileDescriptor {
+        self.poller.descriptor()
+    }
+
+    /// Combine this deadline with host and QEMU readiness in the outer reactor.
+    pub fn poll_at(&mut self, now: Instant) -> Option<Instant> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.flow.as_ref().map(|f| f.deadline))
+            .chain(self.stack.poll_at(now, &self.sockets))
+            .min()
+    }
+
+    /// Drive one bounded round of stack and host I/O without blocking. Fatal
+    /// epoll failures are returned; per-connection errors reset and reclaim only
+    /// that connection. Call again on readiness, a new guest frame or poll_at.
+    pub fn poll(&mut self, now: Instant) -> Result<(), Errno> {
+        self.stack.poll(now, &mut self.sockets);
+        self.observe_guest_states();
+        let mut events = [const { Event { events: 0, data: 0 } }; FLOWS];
+        let count = match self.poller.wait(&mut events, 0) {
+            Ok(count) => count,
+            Err(Errno::EINTR) => 0,
+            Err(error) => return Err(error),
+        };
+        // No admission or slot reuse occurs while this batch is being consumed.
+        for event in &events[..count] {
+            let slot = &mut self.slots[event.data as usize];
+            if let Some(flow) = &mut slot.flow {
+                if !flow.host.is_connected() && event.events & (EPOLLOUT | EPOLLERR | EPOLLHUP) != 0
+                {
+                    match flow.host.finish_connect() {
+                        Ok(()) | Err(Errno::EINTR) => {}
+                        Err(_) => {
+                            self.sockets.get_mut::<tcp::Socket>(slot.guest).abort();
+                            slot.flow = None;
+                        }
+                    }
+                }
+            }
+        }
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            let Some(flow) = &mut slot.flow else { continue };
+            let guest = self.sockets.get_mut::<tcp::Socket>(slot.guest);
+            if now >= flow.deadline
+                || guest.state() == tcp::State::Closed
+                || flow.pump(guest, now, self.timeouts.idle).is_err()
+            {
+                guest.abort();
+                slot.flow = None;
+                continue;
+            }
+            flow.update_interest(guest, &self.poller, index as u64)?;
+        }
+        self.stack.poll(now, &mut self.sockets);
+        self.observe_guest_states();
+        Ok(())
+    }
+
+    fn observe_guest_states(&mut self) {
+        for slot in &mut self.slots {
+            let Some(flow) = &mut slot.flow else { continue };
+            let guest = self.sockets.get_mut::<tcp::Socket>(slot.guest);
+            // A reset during the guest handshake puts smoltcp back in Listen.
+            // That listener must not accept a different source into the old flow.
+            if guest.state() == tcp::State::Closed || (flow.bound && guest.is_listening()) {
+                guest.abort();
+                slot.flow = None;
+            } else if guest.remote_endpoint().is_some() {
+                flow.bound = true;
+            }
+        }
+    }
+}
+
+impl Flow {
+    fn pump(
+        &mut self,
+        guest: &mut tcp::Socket<'_>,
+        now: Instant,
+        idle: Duration,
+    ) -> Result<(), Errno> {
+        if !self.host.is_connected() {
+            return Ok(());
+        }
+        if !self.established {
+            if !matches!(
+                guest.state(),
+                tcp::State::Established | tcp::State::CloseWait
+            ) {
+                return Ok(());
+            }
+            self.established = true;
+            self.deadline = now + idle;
+        }
+
+        if !self.write_closed && guest.can_recv() {
+            let sent = guest
+                .recv(|bytes| {
+                    let result = self.host.send(bytes);
+                    (result.unwrap_or(0), result)
+                })
+                .expect("established connection with readable bytes");
+            match sent {
+                Ok(0) | Err(Errno::EAGAIN | Errno::EINTR) => {}
+                Ok(_) => self.deadline = now + idle,
+                Err(error) => return Err(error),
+            }
+        }
+        if !self.write_closed && !guest.may_recv() {
+            match self.host.shutdown_write() {
+                Ok(()) => {
+                    self.write_closed = true;
+                    self.deadline = now + idle;
+                }
+                Err(Errno::EINTR) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        if !self.read_eof && guest.can_send() {
+            let received = guest
+                .send(|bytes| {
+                    let result = self.host.receive(bytes);
+                    (result.unwrap_or(0), result)
+                })
+                .expect("established connection with writable capacity");
+            match received {
+                Ok(0) => {
+                    self.read_eof = true;
+                    guest.close();
+                    self.deadline = now + idle;
+                }
+                Ok(_) => self.deadline = now + idle,
+                Err(Errno::EAGAIN | Errno::EINTR) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn update_interest(
+        &mut self,
+        guest: &tcp::Socket<'_>,
+        poller: &Poller,
+        token: u64,
+    ) -> Result<(), Errno> {
+        let mut interest = 0;
+        if !self.host.is_connected() {
+            interest = EPOLLOUT;
+        } else if self.established {
+            if !self.write_closed && guest.can_recv() {
+                interest |= EPOLLOUT;
+            }
+            if !self.read_eof && guest.can_send() {
+                interest |= EPOLLIN;
+            }
+        }
+        if interest != self.interest {
+            let fd = self.host.descriptor();
+            if interest == 0 {
+                poller.remove(fd)?;
+            } else if self.interest == 0 {
+                poller.add(fd, token, interest)?;
+            } else {
+                poller.modify(fd, token, interest)?;
+            }
+            self.interest = interest;
+        }
+        Ok(())
+    }
+}

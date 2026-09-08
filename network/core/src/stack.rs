@@ -1,8 +1,8 @@
 //! The network datapath.
 //!
 //! QEMU's framed stream feeds a smoltcp interface acting as the guest gateway.
-//! This module currently contains bounded frame, device, inspection, and
-//! interface primitives; host-socket flow management is not implemented.
+//! This module contains bounded frame, device, inspection, and interface
+//! primitives. Host-socket flow management lives in the `network-linux` crate.
 
 pub mod frame;
 

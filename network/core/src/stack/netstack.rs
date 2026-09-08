@@ -95,6 +95,11 @@ impl NetStack {
     pub fn poll(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> PollResult {
         self.iface.poll(now, &mut self.device, sockets)
     }
+
+    /// Next stack timer, to combine with host readiness and flow deadlines.
+    pub fn poll_at(&mut self, now: Instant, sockets: &SocketSet<'_>) -> Option<Instant> {
+        self.iface.poll_at(now, sockets)
+    }
 }
 
 #[cfg(test)]

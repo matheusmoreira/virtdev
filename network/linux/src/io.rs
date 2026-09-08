@@ -142,6 +142,11 @@ impl Poller {
         Ok(Self(Descriptor(sys::epoll_create1(EPOLL_CLOEXEC)?)))
     }
 
+    /// Borrow the epoll descriptor to watch this interest set in an outer reactor.
+    pub fn descriptor(&self) -> FileDescriptor {
+        self.0.0
+    }
+
     /// Register a borrowed descriptor and an opaque caller-chosen token.
     pub fn add(&self, fd: FileDescriptor, token: u64, events: u32) -> Result<(), Errno> {
         let event = Event {

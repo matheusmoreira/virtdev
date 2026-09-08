@@ -5,6 +5,19 @@ before it can replace passt and the temporary host firewall. The current
 launcher remains authoritative until the replacement passes the migration gate
 below.
 
+## Development status
+
+`network-linux` now connects admitted IPv4/TCP flows to real host sockets using
+the sibling, in-development liblinux checkout. It provides a fixed flow pool,
+bidirectional forwarding, half-close propagation, deadlines and epoll readiness
+for a future packet reactor. Loopback integration tests exercise the guest TCP
+stack and real host TCP together.
+
+This is a library milestone. Zone classification, host-to-guest forwarding,
+the QEMU stream reactor, freestanding executable, DHCP/DNS, UDP/IPv6 and launcher
+lifecycle integration remain outstanding. It does not replace the current
+launcher or firewall. See `linux/README.md` for the development interface.
+
 ## Isolation and policy
 
 - Each VM has its own backend process and bounded state. No flow, DNS, or log
