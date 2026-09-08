@@ -41,6 +41,7 @@ iso_scripts := iso/profiledef.sh \
 	iso/airootfs/root/virtdev/timezone \
 	iso/airootfs/root/virtdev/virtdev-ssh-hostkeys
 test_scripts := $(wildcard tests/run tests/test-*.bash tests/fixtures/*)
+shell_sources := $(scripts) $(private_scripts) $(libraries) $(iso_scripts) $(test_scripts)
 manpages := $(patsubst %.scd,%,$(wildcard man/*.scd))
 
 all: $(compiled_helpers) $(manpages)
@@ -93,8 +94,11 @@ clean:
 	rm -f $(compiled_helpers) $(manpages)
 
 check: $(compiled_helpers)
-	bash -n $(scripts) $(private_scripts) $(libraries) $(iso_scripts) $(test_scripts)
-	shellcheck $(scripts) $(private_scripts) $(libraries) $(iso_scripts) $(test_scripts)
+	@set -e; for script in $(shell_sources); do \
+		printf 'CHECK %s\n' "$${script}"; \
+		bash -n "$${script}"; \
+		shellcheck "$${script}"; \
+	done
 	bash tests/run
 	cargo fmt --manifest-path network/Cargo.toml --all -- --check
 	cargo build --manifest-path network/Cargo.toml --workspace --locked --offline
