@@ -1578,7 +1578,7 @@ fi
 
 printf >&2 '%s\n' "$(terminal_write fg=green "Base system resealed: ${system_directory}" reset)"
 
-outdated_count=0
+declare -a outdated_projects=()
 declare -a resealed_projects=()
 if ! project_list_into resealed_projects; then
   printf >&2 'warning: base resealed, but projects could not be completely enumerated\n'
@@ -1588,7 +1588,7 @@ for p in "${resealed_projects[@]}"; do
   outdated_status=0
   project_is_outdated "${p}" || outdated_status=$?
   case "${outdated_status}" in
-    0) (( ++outdated_count )) ;;
+    0) outdated_projects+=("${p}") ;;
     2) printf >&2 '%s\n' "$(terminal_write fg=yellow "warning: ${p} has a corrupt generation file; cannot assess" reset)" ;;
     3) # The base was just resealed with a freshly written generation, so
        # this is unreachable; warn once and stop the advisory rather than
@@ -1598,11 +1598,15 @@ for p in "${resealed_projects[@]}"; do
   esac
 done
 
-if (( outdated_count > 0 )); then
+if (( ${#outdated_projects[@]} > 0 )); then
   printf >&2 '\n'
-  printf >&2 '%s\n' "$(terminal_write fg=yellow "${outdated_count} project(s) are now outdated. Upgrade them with:" reset)"
+  printf >&2 '%s\n' "$(terminal_write fg=yellow "${#outdated_projects[@]} project(s) are now outdated. Recreate each from a verified pre-maintenance snapshot:" reset)"
   printf >&2 '\n'
-  printf >&2 '    virtdev-upgrade\n'
+  for p in "${outdated_projects[@]}"; do
+    printf >&2 '    virtdev-recreate --no-backup --snapshot YYYY-MM-DD/HH-MM-SS -- %q\n' "${p}"
+  done
+  printf >&2 '\nReplace YYYY-MM-DD/HH-MM-SS with the verified snapshot for that project.\n'
+  printf >&2 'Without a verified snapshot, preserve the project disks and recover them with their matching previous base before recreating.\n'
 else
   printf >&2 '\n'
   printf >&2 'No project virtual machines to upgrade.\n'
