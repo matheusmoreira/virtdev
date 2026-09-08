@@ -101,9 +101,14 @@ done
 export SYSTEMCTL_ACTIVE_STATE=failed
 export SYSTEMCTL_EXEC_MAIN_STATUS=83
 
+# These assertions test provenance, not timeout behavior. A zero-second budget
+# expires at the next monotonic second and can interrupt either manager probe.
+# Deadline exhaustion has separate coverage in test-lifecycle-deadlines.bash.
+readonly classification_timeout=5
+
 runtime_launch_phase_publish "${phase_file}" "${runtime_launch_phase_shim}"
 classification=0
-lifecycle_wait_active virtdev-probe "${runtime_directory}" 0 \
+lifecycle_wait_active virtdev-probe "${runtime_directory}" "${classification_timeout}" \
   || classification=$?
 if (( classification != lifecycle_backend_missing )); then
   printf 'authenticated shim exit 83 classified as %d\n' "${classification}" >&2
@@ -115,7 +120,7 @@ printf 'active\nfailed\n' > "${active_sequence}"
 export SYSTEMCTL_ACTIVE_SEQUENCE_FILE="${active_sequence}"
 runtime_launch_phase_publish "${phase_file}" "${runtime_launch_phase_shim}"
 classification=0
-lifecycle_wait_active virtdev-probe "${runtime_directory}" 5 \
+lifecycle_wait_active virtdev-probe "${runtime_directory}" "${classification_timeout}" \
   || classification=$?
 if (( classification != lifecycle_backend_missing )); then
   printf 'active-to-failed shim exit 83 classified as %d\n' \
@@ -129,10 +134,10 @@ for qemu_status in 83 84 85 86; do
   export SYSTEMCTL_EXEC_MAIN_STATUS
   runtime_launch_phase_publish "${phase_file}" "${runtime_launch_phase_qemu}"
   classification=0
-  lifecycle_wait_active virtdev-probe "${runtime_directory}" 0 \
+  lifecycle_wait_active virtdev-probe "${runtime_directory}" "${classification_timeout}" \
     || classification=$?
   if (( classification != lifecycle_qemu_crashed )); then
-    printf 'QEMU exit %d was misclassified as shim failure %d\n' \
+    printf 'QEMU exit %d returned lifecycle result %d; expected a QEMU crash\n' \
       "${qemu_status}" "${classification}" >&2
     exit 1
   fi
@@ -143,7 +148,7 @@ export SYSTEMCTL_EXEC_MAIN_STATUS
 
 printf 'bad\n' > "${phase_file}"
 classification=0
-lifecycle_wait_active virtdev-probe "${runtime_directory}" 0 \
+lifecycle_wait_active virtdev-probe "${runtime_directory}" "${classification_timeout}" \
   || classification=$?
 if (( classification != lifecycle_qemu_crashed )); then
   printf 'malformed provenance authorized shim diagnosis %d\n' \
@@ -153,7 +158,7 @@ fi
 
 rm "${phase_file}"
 classification=0
-lifecycle_wait_active virtdev-probe "${runtime_directory}" 0 \
+lifecycle_wait_active virtdev-probe "${runtime_directory}" "${classification_timeout}" \
   || classification=$?
 if (( classification != lifecycle_qemu_crashed )); then
   printf 'missing provenance authorized shim diagnosis %d\n' \
