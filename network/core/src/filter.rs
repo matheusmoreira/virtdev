@@ -109,7 +109,7 @@ pub fn loopback(ip: IpAddress) -> bool {
     }
 }
 
-/// The installed firewall's explicit LAN sets. Host-local destinations also
+/// The public zone policy's explicit LAN ranges. Host-local destinations also
 /// count as LAN, including publicly numbered host interfaces.
 pub fn lan(ip: IpAddress) -> bool {
     match canonical(ip) {

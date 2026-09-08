@@ -69,7 +69,7 @@ for code in 103 104; do
     || { printf 'virtdev-start does not document propagated exit %s\n' \
       "${code}" >&2; exit 1; }
 done
-for code in 12 13 14 16 17 18 19 20 21 23; do
+for code in 12 13 14 16 17 18 19 20 23; do
   grep -Eq "^#.*[^0-9]${code}([^0-9]|$)" <<< "${start_header}" \
     || { printf 'virtdev-start launch result %s is undocumented\n' \
       "${code}" >&2; exit 1; }

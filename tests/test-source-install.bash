@@ -41,11 +41,12 @@ for source in "${repository}"/lib/virtdev/*; do
     "${install_root}/opt/virtdev/lib/virtdev/${source##*/}" 644
 done
 
-holder="${install_root}/usr/lib/systemd/system/virtdev-firewall.service"
-pin="${install_root}/usr/lib/systemd/user/virtdev-firewall-pin@.service"
-[[ -f "${holder}" && "$(stat -c '%a' -- "${holder}")" == 644 ]]
-grep -Fqx 'ExecStart=/opt/virtdev/bin/virtdev-firewall hold' "${holder}"
-assert_copy "${repository}/systemd/virtdev-firewall-pin@.service" "${pin}" 644
+[[ ! -e "${install_root}/usr/lib/systemd/system/virtdev-firewall.service" ]]
+[[ ! -e "${install_root}/opt/virtdev/bin/virtdev-firewall" ]]
+"${install_root}/opt/virtdev/bin/virtdev-inspect" --help > "${test_tmp}/inspect-help"
+grep -Fq -- '--pcap' "${test_tmp}/inspect-help"
+# Exercise the installed ELF, pipe protocol and process supervisor, not just copies.
+VIRTDEV_TEST_PREFIX="${install_root}/opt/virtdev" python3 -B "${repository}/tests/network_supervisor.py"
 
 profile="${install_root}/opt/virtdev/share/virtdev/profile"
 while IFS= read -r -d '' source; do
@@ -68,8 +69,8 @@ assert_copy "${repository}/DESIGN.md" \
   "${install_root}/opt/virtdev/share/doc/virtdev/DESIGN.md" 644
 assert_copy "${repository}/LICENSE.AGPLv3" \
   "${install_root}/opt/virtdev/share/licenses/virtdev/LICENSE" 644
-assert_copy "${repository}/man/virtdev-firewall.8" \
-  "${install_root}/opt/virtdev/share/man/man8/virtdev-firewall.8" 644
+assert_copy "${repository}/man/virtdev-network.7" \
+  "${install_root}/opt/virtdev/share/man/man7/virtdev-network.7" 644
 
 installed_bin="${install_root}/opt/virtdev/bin"
 PATH="${installed_bin}:/usr/bin" HOME="${test_tmp}" \

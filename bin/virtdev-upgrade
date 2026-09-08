@@ -24,7 +24,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate arguments manifest project snapshot confirm terminal firewall recreate-result lock ssh mount stop-result frozen-input
+import error validate arguments manifest project snapshot confirm terminal network recreate-result lock ssh mount stop-result frozen-input
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${XDG_CONFIG_HOME:="${HOME}/.config"}"
@@ -65,22 +65,17 @@ lock_acquire
 # falls to its project zone file (resolved down in virtdev-start).
 zone_arg="${flags[zone]:-}"
 if [[ -n "${zone_arg}" ]]; then
-  # Charset is validated UNCONDITIONALLY (matching virtdev-start): a malformed
-  # --zone must fail up-front — even under --unfiltered — not be deferred to
-  # Phase 3 recreate (after every backup + the maintain). The realized-zone
-  # (manifest) check IS skipped under --unfiltered: the lockdown is not enforced
-  # (and may not be applied at all), so the zone need not exist there.
-  firewall_zone_name_valid "${zone_arg}" \
+  # Reject malformed names early. The compatibility full-zone override skips
+  # custom-file validation because that policy is not used by the relaunch.
+  network_zone_name_valid "${zone_arg}" \
     || error 64 <<<"invalid --zone '${zone_arg}' (lowercase letters/digits/_, no dashes or dots)"
   if (( ! flags[unfiltered] )); then
-    firewall_zone_valid "${zone_arg}" \
-      || error 64 <<<"unknown or unapplied --zone '${zone_arg}'. Active zones: $(firewall_zones_active | paste -sd' ')"
+    network_zone_valid "${zone_arg}" \
+      || error 64 <<<"unknown or invalid --zone '${zone_arg}'. Available zones: $(network_zones_active | paste -sd' ')"
   fi
 fi
 
-# Forward the firewall escape hatch to the lockdown-enforcing sub-invocations
-# (Phase 1 start, Phase 2 maintain; Phase 3 recreate appends its own below), so
-# `upgrade --unfiltered` works on a host whose firewall is not applied.
+# Forward the compatibility full-zone override to subcommands.
 unfiltered_opt=()
 (( flags[unfiltered] )) && unfiltered_opt=(--unfiltered)
 
@@ -537,7 +532,7 @@ upgrade_start_resume() {
   if [[ -n "${zone_arg}" ]]; then
     command+=(--zone "${zone_arg}")
   elif [[ -n "${prior_slices[${p}]:-}" ]]; then
-    restore_zone="$(firewall_zone_to_restore "${prior_slices[${p}]}")"
+    restore_zone="$(network_zone_to_restore "${prior_slices[${p}]}")"
     [[ -z "${restore_zone}" ]] || command+=(--zone "${restore_zone}")
   fi
   (( flags[unfiltered] )) && command+=(--unfiltered)
@@ -561,7 +556,7 @@ upgrade_resume() {
     command+=(--zone "${zone_arg}")
   elif [[ -n "${prior_slices[${p}]:-}" ]]; then
     local restore_zone
-    restore_zone="$(firewall_zone_to_restore "${prior_slices[${p}]}")"
+    restore_zone="$(network_zone_to_restore "${prior_slices[${p}]}")"
     [[ -z "${restore_zone}" ]] || command+=(--zone "${restore_zone}")
   fi
   (( flags[unfiltered] )) && command+=(--unfiltered)
@@ -612,7 +607,7 @@ for p in "${included[@]}"; do
   was_running=0
   if project_is_running "${p}"; then
     was_running=1
-    prior_slices["${p}"]="$(firewall_slice_of_unit "virtdev-${p}.service")"
+    prior_slices["${p}"]="$(network_slice_of_unit "virtdev-${p}.service")"
   fi
 
   if (( ! was_running )); then
@@ -737,7 +732,7 @@ for p in "${included[@]}"; do
   if [[ -n "${zone_arg}" ]]; then
     recreate_opts+=(--zone "${zone_arg}")
   elif [[ -n "${prior_slices[${p}]:-}" ]]; then
-    restore_zone="$(firewall_zone_to_restore "${prior_slices[${p}]}")"
+    restore_zone="$(network_zone_to_restore "${prior_slices[${p}]}")"
     [[ -n "${restore_zone}" ]] && recreate_opts+=(--zone "${restore_zone}")
   fi
   (( flags[unfiltered] )) && recreate_opts+=(--unfiltered)

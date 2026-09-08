@@ -1,9 +1,8 @@
 # Replacement network contract
 
 This file defines the behavior the freestanding Rust backend must preserve
-before it can replace passt and the temporary host firewall. The current
-launcher remains authoritative until the replacement passes the migration gate
-below.
+for the rootless backend used by project, maintenance and installer VMs.
+The implementation replaces passt and host nftables rules with per-VM admission.
 
 ## Finished replacement scope
 
@@ -21,26 +20,21 @@ capture loss. Monitoring work and storage are bounded per VM; a slow monitor
 cannot stall forwarding or widen policy. Encrypted application payloads remain
 encrypted; frame and flow metadata remain observable.
 
-## Development status
+## Implementation status
 
-`network-linux` now connects admitted IPv4/TCP flows to real host sockets using
-the sibling, in-development liblinux checkout. It provides a fixed flow pool,
-bidirectional forwarding, half-close propagation, deadlines and epoll readiness
-through a bounded Unix stream reactor. A freestanding development executable,
-`virtdev-net`, listens for one QEMU connection and forwards only explicitly
-granted TCP endpoints. Tests exercise the executable, guest TCP stack, real
-Unix streams and host TCP together. Complete-frame observation hooks cover
-ingress outcomes and sent egress without duplicate events on I/O retries.
-Optional nonblocking inspection output exports full frames and capture-loss
-counts to a per-VM collector, which displays metadata and saves bounded PCAP.
+The static `virtdev-net` executable is `no_std` and allocation free, using
+liblinux for host syscalls and a shared smoltcp interface for guest TCP/control
+traffic. Fixed pools forward IPv4/IPv6 TCP, UDP and echo. DHCPv4 and IPv6
+router advertisements configure the link. UDP supports bounded fragment
+reassembly/reply fragmentation and ICMP unreachable/MTU errors. DNS uses the
+ordinary UDP/TCP policy, including truncated-response TCP fallback.
 
-This is a development runtime milestone. DHCPv4 and IPv6 router advertisements configure the private link. Loopback
-host SSH ingress works independently of egress admission. TCP and UDP forward
-over IPv4 and IPv6, including bounded UDP fragmentation/reassembly and DNS
-UDP/TCP fallback. Kernel-backed zone classification and custom host-port admission are available
-in the development executable. External echo and UDP unreachable/MTU error translation are implemented.
-Installed zone-file/lifecycle integration remains outstanding. It does not replace the current
-launcher or firewall. See `linux/README.md` for the development interface.
+`virtdev-netexec` supervises the backend and QEMU through inherited-pipe
+readiness. Project and maintenance launches require live backend proof before
+publishing SSH readiness. Installer cleanup also requires child-reaping proof.
+`virtdev status` and `virtdev list` expose `running-offline` after backend death.
+Packet inspection is available through `virtdev inspect` and launch `--inspect`.
+See `linux/README.md` for resource bounds, supported packet forms and limitations.
 
 ## Isolation and policy
 
@@ -57,7 +51,8 @@ launcher or firewall. See `linux/README.md` for the development interface.
   that could disclose policy or destination state.
 
 Flow admission is keyed by protocol and source/destination address family,
-address and port. Retransmitted SYNs are idempotent for that key. UDP admission waits for a complete checksum-validated datagram; incomplete
+address and port. Retransmitted SYNs are idempotent for that key. UDP admission
+waits for a complete checksum-validated datagram; incomplete
 fragment assemblies never open host sockets.
 
 ## DNS authority
@@ -83,9 +78,12 @@ is implied yet.
 
 ## Migration gate
 
-The Rust backend becomes the default only after the canonical gate covers the
-finished replacement scope above, zone
+The canonical gate covers the finished replacement scope above, zone
 semantics, full flow identity, bounded parser and resource failure, stream
 short-I/O, exact QEMU feature arguments, readiness, backend death, cleanup, and
-packaged execution. The temporary firewall stays untouched until that behavior
-is implemented and verified; removal is a separate migration.
+packaged execution. Rust tests, shell lifecycle checks, real systemd/QMP checks
+and the disposable VM smoke cover these boundaries. `network/tools/vm_smoke.py`
+boots a real kernel with DHCP/SLAAC, strict SSH, fragmented UDP, an IPv6-only
+resolver with TCP fallback, and an IPv6 HTTP package download/pacman install.
+Run it against an installed staging prefix before a release. It requires KVM
+and an unprivileged user/network namespace; it changes only that namespace.

@@ -137,11 +137,12 @@ if ! grep -Fq "if ! ip_literal_is_valid \"\${dns}\"; then" \
 fi
 
 # shellcheck disable=SC1090
-source "${repository}/lib/virtdev/passt"
-declare -a passt_argv=()
-VIRTDEV_DNS=192.0.2.53 passt_command passt_argv "${test_tmp}/network.sock"
-if [[ " ${passt_argv[*]} " == *' --dns '* \
-      || " ${passt_argv[*]} " == *' 192.0.2.53 '* ]]; then
+source "${repository}/lib/virtdev/import"
+import network
+declare -a network_argv=()
+VIRTDEV_DNS=192.0.2.53 network_zone_command network_argv wan
+if [[ " ${network_argv[*]} " == *' --dns '* \
+      || " ${network_argv[*]} " == *' 192.0.2.53 '* ]]; then
   printf 'install-time DNS leaked into the runtime backend argv\n' >&2
   exit 1
 fi

@@ -10,3 +10,5 @@ libexec/virtdev/virtdev-file-state
 libexec/virtdev/virtdev-publish
 libexec/virtdev/virtdev-remove-tree
 man/*.[1-8]
+libexec/virtdev/virtdev-net
+libexec/virtdev/virtdev-inspect-packets

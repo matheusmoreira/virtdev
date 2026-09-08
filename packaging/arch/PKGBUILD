@@ -1,0 +1,37 @@
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC2154  # makepkg metadata and provided variables
+# Maintainer: Matheus Afonso Martins Moreira <matheus@matheusmoreira.com>
+pkgname=virtdev-git
+pkgver=r1
+pkgrel=1
+pkgdesc='Isolated virtual development machines on KVM/QEMU'
+arch=('x86_64')
+url='https://github.com/matheusmoreira/virtdev'
+license=('AGPL-3.0-or-later')
+depends=('bash>=5.3' 'qemu-img' 'qemu-system-x86' 'edk2-ovmf' 'openssh' 'socat' 'jq')
+optdepends=('archiso: installation ISO generation' 'rsync: backup, restore and transfer' 'python: packet inspection')
+makedepends=('git' 'rust' 'scdoc')
+checkdepends=('shellcheck' 'python' 'rsync')
+provides=('virtdev')
+conflicts=('virtdev')
+_liblinux_commit=f3ab3491032da9355a130b06263521c5164b9784
+source=("${pkgname}::git+${url}.git"
+        "liblinux::git+https://github.com/matheusmoreira/liblinux.git#commit=${_liblinux_commit}")
+sha256sums=('SKIP' 'SKIP')
+
+pkgver() {
+  cd "${pkgname}" || return
+  printf 'r%s.%s' "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  make -C "${pkgname}"
+}
+
+check() {
+  CARGO_BUILD_JOBS=1 RUST_TEST_THREADS=1 make -C "${pkgname}" check
+}
+
+package() {
+  make -C "${pkgname}" DESTDIR="${pkgdir}" PREFIX=/usr install
+}

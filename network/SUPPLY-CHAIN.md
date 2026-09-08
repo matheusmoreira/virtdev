@@ -10,11 +10,13 @@ The in-development `network-linux` crate additionally uses **the local sibling
 explicit development dependency: Cargo.lock records its version but does not
 pin or checksum its source, and edits in that checkout affect the next build.
 It has not been included in this audit or vendored. Development initially uses
-liblinux 0.3.0 at `f3ab3491032da9355a130b06263521c5164b9784`. Reproducible packaging
-and review of this dependency remain necessary before the backend is deployed.
+liblinux 0.3.0 at `f3ab3491032da9355a130b06263521c5164b9784`. The Arch
+recipe now pins this revision separately from Cargo.lock. Liblinux hardening
+and a dependency audit remain deferred development work; the registry audit
+below does not cover it.
 
 **Audited:** 2026-07-19 · **Toolchain:** Arch `rust` 1.97.0 (system-signed —
-one trust root with the rest of virtdev's runtime: qemu, nftables, …).
+one trust root with the rest of virtdev's runtime: qemu, openssh, …).
 
 ## Policy (how the lock is enforced)
 

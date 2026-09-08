@@ -271,6 +271,7 @@ SYSTEMCTL_STOP_FILE="${stop_marker}" \
 SYSTEMD_RUN_MARKER="${marker}" \
 SYSTEMD_RUN_ARGV_FILE="${argv_file}" \
 SYSTEMD_RUN_STATUS=42 \
+XDG_CONFIG_HOME="${test_tmp}/custom config" \
 START_RUNTIME_DIRECTORY="${project_directory}" \
 PATH="${fixture_bin}:${PATH}" \
 HOME="${test_tmp}" \
@@ -307,10 +308,17 @@ done
 mapfile -d '' -t systemd_run_argv < "${argv_file}"
 expected_monitor="--setenv=VIRTDEV_STOP_MONITOR_SOCK=${project_directory}/monitor.sock"
 expected_stop="--property=ExecStop=${repository}/libexec/virtdev/virtdev-stop-acpi probe \${MAINPID}"
+expected_config="--setenv=XDG_CONFIG_HOME=${test_tmp}/custom config"
 if [[ ! " ${systemd_run_argv[*]} " == *" ${expected_monitor} "* \
     || ! " ${systemd_run_argv[*]} " == *" ${expected_stop} "* ]]; then
   printf 'start did not bind the stop hook to its monitor and main process\n' >&2
   printf 'argv: %q\n' "${systemd_run_argv[@]}" >&2
+  exit 1
+fi
+
+if [[ ! " ${systemd_run_argv[*]} " == *" ${expected_config} "* \
+    || ! " ${systemd_run_argv[*]} " == *' --expand-environment=no '* ]]; then
+  printf 'start did not preserve the zone configuration root and literal arguments\n' >&2
   exit 1
 fi
 
@@ -321,3 +329,4 @@ printf 'ok - start rechecks unit state at the submission boundary\n'
 printf 'ok - failed submission never claims or stops the fixed unit name\n'
 printf 'ok - ambiguous submission reports the required ownership inspection\n'
 printf 'ok - start binds ExecStop to the exact monitor and systemd main PID\n'
+printf 'ok - start preserves custom zone configuration across systemd submission\n'

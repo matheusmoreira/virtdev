@@ -59,6 +59,10 @@ done
 
 publish_runtime="${test_tmp}/publish-runtime"
 mkdir "${publish_runtime}"
+if lifecycle_publish_ready "${publish_runtime}" 2222; then
+  printf 'readiness accepted a missing backend proof\n' >&2; exit 1
+fi
+runtime_network_publish "${publish_runtime}" ready "$$" "$(runtime_process_identity "$$")" 2222
 if ! lifecycle_publish_ready "${publish_runtime}" 2222 \
     || [[ "$(< "$(runtime_port_file "${publish_runtime}")")" != 2222 \
           || -e "$(runtime_port_tmp_file "${publish_runtime}")" ]]; then

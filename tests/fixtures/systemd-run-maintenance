@@ -40,6 +40,18 @@ if [[ -n "${MAINTENANCE_PANIC_PAUSE_MARKER:-}" ]]; then
 fi
 printf 'active\n' > "${SYSTEMCTL_STATE_FILE}"
 mkdir -p "${MAINTENANCE_RUNTIME_DIRECTORY}"
+# Mock readiness belongs to this live test caller, with the requested port.
+# shellcheck disable=SC1090
+source "${VIRTDEV_TEST_REPOSITORY:?}/lib/virtdev/import"
+import runtime
+forward=''
+previous=''
+for argument in "$@"; do
+  [[ "${previous}" != --forward ]] || forward="${argument}"
+  previous="${argument}"
+done
+runtime_network_publish "${MAINTENANCE_RUNTIME_DIRECTORY}" ready "${PPID}" \
+  "$(runtime_process_identity "${PPID}")" "${forward}"
 printf 'qemu\n' > "${MAINTENANCE_RUNTIME_DIRECTORY}/launch.phase"
 if [[ "${MAINTENANCE_MALFORMED_CONTROL:-0}" == 1 ]]; then
   mkdir "${MAINTENANCE_RUNTIME_DIRECTORY}/monitor.sock"

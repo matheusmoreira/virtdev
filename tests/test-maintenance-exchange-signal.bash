@@ -3,6 +3,7 @@
 set -euo pipefail
 
 repository="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
+export VIRTDEV_TEST_REPOSITORY="${repository}"
 test_tmp="$(mktemp -d)"
 qmp_pid_file="${test_tmp}/qmp-server.pid"
 cleanup() {

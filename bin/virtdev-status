@@ -7,6 +7,7 @@
 # Machine-readable: stdout contains one of:
 #
 #   running
+#   running-offline
 #   stopped
 #   starting
 #   stopping
@@ -21,7 +22,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate arguments machine
+import error validate arguments machine runtime
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 
@@ -51,4 +52,8 @@ case "${target_status}" in
   "${machine_target_missing}") error 3 <<<"Machine target not found: ${project}" ;;
 esac
 
-machine_state "${project}"
+state="$(machine_state "${project}")"
+if [[ "${state}" == running ]] && ! runtime_network_ready "${VIRTDEV_MACHINE_RUNTIME_DIR}"; then
+  state=running-offline
+fi
+printf '%s\n' "${state}"

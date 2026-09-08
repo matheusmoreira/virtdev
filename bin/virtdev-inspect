@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154  # imported helper path
+# Receive a VM's complete packet observations and optionally save bounded PCAP.
+set -euo pipefail
+# shellcheck disable=SC1090,SC1091
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
+import error
+command -v python3 &>/dev/null || error 3 <<<'Packet inspection requires python: pacman -S python'
+exec python3 "${virtdev_libexec_directory}/virtdev-inspect-packets" "$@"

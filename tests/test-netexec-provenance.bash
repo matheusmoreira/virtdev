@@ -19,10 +19,10 @@ fixture_bin="${test_tmp}/bin"
 runtime_directory="${test_tmp}/runtime"
 mkdir -p "${fixture_bin}" "${runtime_directory}"
 chmod 0700 "${runtime_directory}"
-cp "${repository}/tests/fixtures/passt-success" "${fixture_bin}/passt"
 cp "${repository}/tests/fixtures/qemu-exit" "${fixture_bin}/qemu-test"
-chmod +x "${fixture_bin}/passt" "${fixture_bin}/qemu-test"
+chmod +x "${fixture_bin}/qemu-test"
 
+export NETWORK_TEST_SOCKET="${runtime_directory}/network.sock"
 phase_file="${runtime_directory}/launch.phase"
 output="${test_tmp}/output"
 
@@ -41,7 +41,7 @@ if [[ "$(< "${phase_file}")" != shim ]]; then
   exit 1
 fi
 
-# A later port observation cannot authenticate why passt failed.
+# A later port observation cannot authenticate why backend failed.
 export PATH="${repository}/tests/fixtures:${fixture_bin}:${PATH}"
 # shellcheck disable=SC1090
 source "${repository}/lib/virtdev/import"
@@ -66,7 +66,7 @@ if ! port_in_use "${occupied_port}"; then
 fi
 
 status=0
-PASST_EXIT_STATUS=42 PATH="${fixture_bin}:${PATH}" \
+PATH="${fixture_bin}:${PATH}" \
   "${repository}/libexec/virtdev/virtdev-netexec" \
     --runtime-dir "${runtime_directory}" \
     --forward "${occupied_port}" \
@@ -74,13 +74,14 @@ PASST_EXIT_STATUS=42 PATH="${fixture_bin}:${PATH}" \
 kill "${listener_pid}" 2>/dev/null || true
 wait "${listener_pid}" 2>/dev/null || true
 listener_pid=''
-if (( status != passt_init_failure_exit_code )); then
-  printf 'unrelated port occupancy changed passt failure to %d\n' "${status}" >&2
+if (( status != network_init_failure_exit_code )); then
+  printf 'unrelated port occupancy changed backend failure to %d\n' "${status}" >&2
   cat "${output}" >&2
   exit 1
 fi
 
 for qemu_status in 83 84 85 86; do
+  runtime_clean "${runtime_directory}"
   status=0
   PATH="${fixture_bin}:${PATH}" QEMU_EXIT_STATUS="${qemu_status}" \
     "${repository}/libexec/virtdev/virtdev-netexec" \

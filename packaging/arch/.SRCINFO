@@ -1,0 +1,31 @@
+pkgbase = virtdev-git
+	pkgdesc = Isolated virtual development machines on KVM/QEMU
+	pkgver = r1
+	pkgrel = 1
+	url = https://github.com/matheusmoreira/virtdev
+	arch = x86_64
+	license = AGPL-3.0-or-later
+	checkdepends = shellcheck
+	checkdepends = python
+	checkdepends = rsync
+	makedepends = git
+	makedepends = rust
+	makedepends = scdoc
+	depends = bash>=5.3
+	depends = qemu-img
+	depends = qemu-system-x86
+	depends = edk2-ovmf
+	depends = openssh
+	depends = socat
+	depends = jq
+	optdepends = archiso: installation ISO generation
+	optdepends = rsync: backup, restore and transfer
+	optdepends = python: packet inspection
+	provides = virtdev
+	conflicts = virtdev
+	source = virtdev-git::git+https://github.com/matheusmoreira/virtdev.git
+	source = liblinux::git+https://github.com/matheusmoreira/liblinux.git#commit=f3ab3491032da9355a130b06263521c5164b9784
+	sha256sums = SKIP
+	sha256sums = SKIP
+
+pkgname = virtdev-git

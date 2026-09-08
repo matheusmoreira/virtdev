@@ -172,7 +172,7 @@ fi
 unset SYSTEMCTL_UNREACHABLE
 
 for state_case in \
-    active:running inactive:stopped activating:starting \
+    active:running-offline inactive:stopped activating:starting \
     deactivating:stopping reloading:unknown; do
   active_state="${state_case%%:*}"
   expected="${state_case#*:}"

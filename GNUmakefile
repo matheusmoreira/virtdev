@@ -8,6 +8,8 @@ CC := $(CC)
 CFLAGS ?= -Wall -Wextra -Wpedantic -O2
 CFLAGS := $(CFLAGS)
 
+CARGO ?= cargo
+
 LDFLAGS ?=
 LDFLAGS := $(LDFLAGS)
 
@@ -24,8 +26,6 @@ docdir ?= $(datadir)/doc/virtdev
 licensedir ?= $(datadir)/licenses/virtdev
 mandir ?= $(datadir)/man
 profiledir ?= $(datadir)/virtdev/profile
-systemdsystemunitdir ?= /usr/lib/systemd/system
-systemduserunitdir ?= /usr/lib/systemd/user
 
 scripts := $(wildcard bin/virtdev bin/virtdev-*)
 compiled_helpers := libexec/virtdev/virtdev-copy-tree \
@@ -34,7 +34,9 @@ compiled_helpers := libexec/virtdev/virtdev-copy-tree \
 	libexec/virtdev/virtdev-file-state \
 	libexec/virtdev/virtdev-publish \
 	libexec/virtdev/virtdev-remove-tree
-private_scripts := $(filter-out $(compiled_helpers),$(wildcard libexec/virtdev/*))
+network_helper := libexec/virtdev/virtdev-net
+inspection_helper := libexec/virtdev/virtdev-inspect-packets
+private_scripts := $(filter-out $(compiled_helpers) $(network_helper) $(inspection_helper),$(wildcard libexec/virtdev/*))
 libraries := $(wildcard lib/virtdev/*)
 iso_scripts := iso/profiledef.sh \
 	iso/airootfs/root/virtdev/install.sh \
@@ -44,7 +46,18 @@ test_scripts := $(wildcard tests/run tests/test-*.bash tests/fixtures/*)
 shell_sources := $(scripts) $(private_scripts) $(libraries) $(iso_scripts) $(test_scripts)
 manpages := $(patsubst %.scd,%,$(wildcard man/*.scd))
 
-all: $(compiled_helpers) $(manpages)
+all: $(compiled_helpers) $(network_helper) $(inspection_helper) $(manpages)
+
+# Cargo tracks the complete vendored/path dependency graph. A single release
+# build supplies the exact executable used in the source tree and install image.
+$(network_helper): FORCE
+	$(CARGO) build --manifest-path network/Cargo.toml --package network-linux --features runtime --release --locked --offline
+	install -m 0755 network/target/release/virtdev-net $@
+
+$(inspection_helper): network/tools/inspect_packets.py
+	install -m 0755 $< $@
+
+FORCE:
 
 libexec/virtdev/virtdev-copy-tree: source/virtdev/copy-tree.c
 	$(CC) -std=c99 $(CFLAGS) $(LDFLAGS) -o $@ $<
@@ -71,19 +84,20 @@ install: all
 	install -d "$(DESTDIR)$(bindir)" "$(DESTDIR)$(libdir)" \
 		"$(DESTDIR)$(libexecdir)" "$(DESTDIR)$(profiledir)"
 	install -m 0755 $(scripts) "$(DESTDIR)$(bindir)"
-	install -m 0755 $(compiled_helpers) $(private_scripts) \
+	install -m 0755 $(compiled_helpers) $(network_helper) $(inspection_helper) $(private_scripts) \
 		"$(DESTDIR)$(libexecdir)"
 	install -m 0644 $(libraries) "$(DESTDIR)$(libdir)"
-	install -Dm0644 systemd/virtdev-firewall.service \
-		"$(DESTDIR)$(systemdsystemunitdir)/virtdev-firewall.service"
-	sed -i 's|/usr/bin/virtdev-firewall|$(bindir)/virtdev-firewall|g' \
-		"$(DESTDIR)$(systemdsystemunitdir)/virtdev-firewall.service"
-	install -Dm0644 systemd/virtdev-firewall-pin@.service \
-		"$(DESTDIR)$(systemduserunitdir)/virtdev-firewall-pin@.service"
 	cp -a --no-preserve=ownership -- iso/. "$(DESTDIR)$(profiledir)/"
 	install -Dm0644 README.md "$(DESTDIR)$(docdir)/README.md"
 	install -Dm0644 DESIGN.md "$(DESTDIR)$(docdir)/DESIGN.md"
+	install -d "$(DESTDIR)$(docdir)/network/linux"
+	install -m 0644 network/CONTRACT.md network/MIGRATION.md network/SUPPLY-CHAIN.md "$(DESTDIR)$(docdir)/network/"
+	install -m 0644 network/linux/README.md "$(DESTDIR)$(docdir)/network/linux/README.md"
 	install -Dm0644 LICENSE.AGPLv3 "$(DESTDIR)$(licensedir)/LICENSE"
+	install -Dm0644 ../liblinux/LICENSE.MIT "$(DESTDIR)$(licensedir)/liblinux/LICENSE.MIT"
+	@set -e; for license in network/vendor/*/LICENSE* network/vendor/*/COPYING; do \
+		install -Dm0644 "$$license" "$(DESTDIR)$(licensedir)/$${license#network/vendor/}"; \
+	done
 	@for page in $(manpages); do \
 		section=$${page##*.}; \
 		install -Dm0644 "$${page}" \
@@ -91,9 +105,9 @@ install: all
 	done
 
 clean:
-	rm -f $(compiled_helpers) $(manpages)
+	rm -f $(compiled_helpers) $(network_helper) $(inspection_helper) $(manpages)
 
-check: $(compiled_helpers)
+check: $(compiled_helpers) $(network_helper) $(inspection_helper)
 	@set -e; for script in $(shell_sources); do \
 		printf 'CHECK %s\n' "$${script}"; \
 		bash -n "$${script}"; \
@@ -105,4 +119,4 @@ check: $(compiled_helpers)
 	cargo test --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline
 	python3 -B -m unittest discover -s network/tools -p 'test_*.py'
 
-.PHONY: all install clean check
+.PHONY: all install clean check FORCE

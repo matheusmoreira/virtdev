@@ -65,7 +65,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error lock arguments terminal ssh ip integer qemu mount
+import error lock arguments terminal ssh ip integer qemu mount runtime
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_CACHE:="${XDG_CACHE_HOME:-${HOME}/.cache}/virtdev"}"
@@ -109,7 +109,7 @@ for timeout_name in VIRTDEV_INSTALL_SOCKET_TIMEOUT \
 done
 
 # shellcheck disable=SC2034  # spec/companions read via nameref
-declare -A spec=([timezone]=value [locale]=value [keymap]=value
+declare -A spec=([inspect]=value [timezone]=value [locale]=value [keymap]=value
                  [dns]=value [packages]=value [script]=value
                  [inventory]=value)
 # shellcheck disable=SC2034
@@ -214,7 +214,9 @@ Remove the system directory manually to reinstall.
 MESSAGE
 fi
 
-mkdir -p "${installation_directory}"
+runtime_socket_paths_fit "${installation_directory}" \
+  || error 6 <<<"Installation runtime path is too long for Unix sockets. Use a shorter VIRTDEV_HOME."
+(umask 077; mkdir -p "${installation_directory}")
 
 install_sock="${installation_directory}"/install.sock
 console_sock="${installation_directory}"/console.sock
@@ -327,6 +329,9 @@ cleanup_partial_installation() {
     qemu_pid=''
   fi
 
+  if ! runtime_network_terminal "${installation_directory}"; then
+    children_terminal=0
+  fi
   if (( children_terminal )); then
     if ! (( install_succeeded )); then
       local mount_path="" remove_status=0
@@ -341,6 +346,7 @@ cleanup_partial_installation() {
     else
       rm -f -- "${install_sock:-}" "${console_sock:-}" \
         "${install_progress:-}" "${progress_fifo:-}" "${install_ssh_key:-}"
+      runtime_clean "${installation_directory}" || true
     fi
   else
     printf >&2 'warning: preserving installation state because child termination is indeterminate: %s\n' \
@@ -446,7 +452,13 @@ printf >&2 'Booting installer...\n'
 printf >&2 'On failure, attach to the console for debugging:\n'
 printf >&2 '    socat - UNIX-CONNECT:%s\n\n' "${console_sock}"
 
-qemu-system-x86_64 \
+declare -a install_network_argv=()
+qemu_network_command install_network_argv "${installation_directory}"
+declare -a inspection_opt=()
+[[ -z "${flags[inspect]:-}" ]] || inspection_opt=(--inspect "${flags[inspect]}")
+"${virtdev_libexec_directory}/virtdev-netexec" \
+    --runtime-dir "${installation_directory}" --zone wan "${inspection_opt[@]}" -- \
+  qemu-system-x86_64 \
     -enable-kvm \
     -cpu host \
     -machine q35 \
@@ -458,8 +470,7 @@ qemu-system-x86_64 \
     -drive file="${qemu_home_disk}",if=virtio,format=qcow2 \
     -cdrom "${VIRTDEV_ISO}" \
     -boot order=d,menu=off \
-    -netdev user,id=net0 \
-    -device virtio-net-pci,netdev=net0 \
+    "${install_network_argv[@]}" \
     -device virtio-rng-pci \
     -display none \
     -serial unix:"${qemu_console_sock}",server=on,wait=off \
@@ -590,10 +601,11 @@ MESSAGE
   fi
   qemu_status="${child_wait_status}"
   qemu_pid=''
-  if (( qemu_status != 0 )); then
+  if (( qemu_status != 0 )) || ! runtime_network_terminal "${installation_directory}"; then
     error 10 <<MESSAGE
-Installer reported completion, but QEMU exited with status ${qemu_status}.
-The installation is not accepted as cleanly terminated and will be discarded.
+Installer reported completion, but clean child termination was not proven
+(supervisor exit status ${qemu_status}). The installation is not accepted.
+Cleanup preserves its files if any child may still be using them.
 MESSAGE
   fi
 

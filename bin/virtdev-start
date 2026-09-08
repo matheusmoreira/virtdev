@@ -11,7 +11,7 @@
 # because submission may be ambiguous. Accepted submissions use 12 for an early
 # QEMU/netexec exit, 13 for QMP unready, 14 for an unknown lifecycle result, 16
 # for activation timeout, 17 for cleanup/publication failure, 18/19 for a
-# missing/failed backend, 20 for missing QEMU, and 21 for lost filter proof.
+# missing/failed backend, 20 for missing QEMU.
 # Missing socat or jq exits 23; an indeterminate host-port probe exits 24.
 # Guest boot remains asynchronous.
 # Shared SSH preflights propagate exit 103 for corrupt project host identity and
@@ -33,7 +33,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate lock arguments project terminal port qemu firewall runtime lifecycle integer ssh
+import error validate lock arguments project terminal port qemu network runtime lifecycle integer ssh
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_VM_MEMORY:=4096}"
@@ -52,9 +52,9 @@ if ! integer_is_bounded_positive "${VIRTDEV_STOP_TIMEOUT}" 86400; then
 fi
 
 # shellcheck disable=SC2034  # spec/companions read via nameref
-declare -A spec=([zone]=value [unfiltered]=bool)
+declare -A spec=([zone]=value [unfiltered]=bool [inspect]=value)
 # shellcheck disable=SC2034
-declare -A spec_placeholders=([zone]=zone)
+declare -A spec_placeholders=([zone]=zone [inspect]=socket)
 # shellcheck disable=SC2034
 declare -a spec_positionals=(project "port?")
 # shellcheck disable=SC2034
@@ -97,48 +97,21 @@ Install jq and retry: pacman -S jq
 MESSAGE
 fi
 
-# Network isolation (Phase 2). Resolve the zone, enforce the host egress
-# lockdown, and resolve the systemd slice the virtual machine launches into —
-# all before taking the lock, so a refused launch never blocks another virtdev
-# operation. Zone precedence: an explicit --zone wins; else the project's
-# configured default (its host-side `zone` file); else 'none' (start fully
-# locked). firewall_zone_default already falls back to 'none' for an
-# absent/invalid file. firewall_slice_for routes EVERY launch through the one
-# helper so a new path cannot silently skip --slice and escape the baseline.
+# Explicit zone, host-controlled project default, then deny by default.
 zone="${flags[zone]:-}"
 if [[ -n "${zone}" ]]; then
-  firewall_zone_name_valid "${zone}" \
-    || error 64 <<<"invalid --zone '${zone}' (lowercase letters/digits/_, no dashes or dots)"
+  network_zone_name_valid "${zone}" \
+    || error 64 <<<"invalid --zone '${zone}' (lowercase letters/digits/_, maximum 32)"
 else
-  zone="$(firewall_zone_default "${project}")"
+  zone="$(network_zone_default "${project}")"
 fi
-
-unfiltered=0
-if [[ -n "${flags[unfiltered]:-}" && "${flags[unfiltered]}" != "0" ]]; then
-  unfiltered=1
+if [[ "${flags[unfiltered]:-0}" != 0 ]]; then
+  printf >&2 '%s\n' 'warning: --unfiltered is deprecated; using --zone full.'
+  zone=full
 fi
-if (( unfiltered )); then
-  firewall_require --unfiltered
-else
-  firewall_require
-  # Realized-zone guard: the resolved zone (explicit --zone or the project
-  # default) must be a built-in or a custom zone present in the loaded ruleset's
-  # manifest. A charset-valid but unapplied name (a typo, or a zone-definition
-  # file not yet applied) fails HERE with guidance, instead of launching into an
-  # empty slice that silently locks. (firewall/zones absent -> built-ins only.)
-  firewall_zone_valid "${zone}" || error 22 <<MESSAGE
-zone '${zone}' is not active in the host firewall (unknown, or defined but not applied).
-Active zones: $(firewall_zones_active | paste -sd' ')
-If you just created or edited a custom zone, apply it: sudo virtdev firewall apply
-MESSAGE
-fi
-slice="$(firewall_slice_for "${zone}")"
-
-# `filtered` is the inverse of --unfiltered and keys every firewall decision in this
-# script (launch guard, realized-zone guard, host-map, post-launch assert), so they
-# move together (design-S4 D3). The host-map decision (open_host_map) reads the
-# firewall manifest, so it is resolved later UNDER the lock — see below.
-filtered=$(( ! unfiltered ))
+network_zone_valid "${zone}" \
+  || error 22 <<<"Unknown or invalid zone '${zone}'. Check ~/.config/virtdev/zones/${zone}."
+slice="$(network_slice_for "${zone}")"
 
 # Held until after systemd confirms the transient unit is active, so
 # any other virtdev script that arrives during the critical section
@@ -147,21 +120,6 @@ filtered=$(( ! unfiltered ))
 lock_acquire
 
 project_require_ordinary "${project}"
-
-# Resolve the host-map decision UNDER the lock. open_host_map says whether passt opens
-# the guest->host loopback map; it reads the firewall manifest, which a concurrent
-# `virtdev firewall apply` reload rewrites. apply holds THIS SAME lock across its
-# scan->reload->manifest-write, so reading the manifest here cannot race a last-hole-
-# removing apply: either this launch wins the lock and apply's later scan sees this
-# machine's open map via its ExecStart marker and refuses (exit 100), or apply wins
-# and this reads the already-updated manifest. Gated on filtered: an unfiltered launch
-# never opens the map (the per-port nft narrowing is the map's sole confinement, and
-# --unfiltered switches it off), which also keeps the exit-100 guard exact — no
-# --allow-host-loopback in the ExecStart, so apply reads the map closed.
-open_host_map=0
-if (( filtered )) && firewall_zone_needs_hostmap "${zone}"; then
-  open_host_map=1
-fi
 
 ssh_guest_contract_require "${project}"
 
@@ -173,7 +131,7 @@ for file in system.qcow2 home.qcow2 nvram; do
 done
 
 # Harden the per-project directory so that socket files (monitor, console,
-# passt) are not reachable by other local users. Pre-existing directories
+# network) are not reachable by other local users. Pre-existing directories
 # (created before this hardening) are updated on every start.
 chmod 0700 "${project_directory}"
 
@@ -288,7 +246,7 @@ if [[ $# -eq 2 ]]; then
   # Explicit port from command line.
   # Require the same canonical representation that is persisted and consumed;
   # accepting a leading-zero spelling here would make Bash printf/arithmetic,
-  # passt, and later readers disagree about the endpoint.
+  # backend, and later readers disagree about the endpoint.
   port="${2}"
   if ! port_is_valid "${port}"; then
     error 7 <<<"Invalid port: '${port}' (must be canonical decimal 1024-65535, without leading zeros)"
@@ -395,17 +353,13 @@ qemu_command qemu_argv \
 # can query ExecMainStatus or similar post-mortem properties. virtdev-stop
 # reads those properties after the VM exits; leaving --collect off keeps
 # the unit loaded until reset-failed or the next virtdev-start clears it.
-# Open passt's guest->host loopback map iff this is a FILTERED launch into a
-# host-hole zone (open_host_map, resolved once above). The per-port restriction is
-# enforced by the nft rules, not passt, whose host map is all-or-nothing — so the
-# map is opened only when nft is actually enforcing it.
 declare -a netexec_opts=(
   --runtime-dir "${project_directory}"
   --forward "${port}"
+  --zone "${zone}"
 )
-if (( open_host_map )); then
-  netexec_opts+=(--allow-host-loopback)
-fi
+
+[[ -z "${flags[inspect]:-}" ]] || netexec_opts+=(--inspect "${flags[inspect]}")
 
 # External unit operations are outside the store lock; close that window before
 # submitting a new owner for the same runtime paths.
@@ -414,9 +368,11 @@ require_terminal_unit
 submission_status=0
 systemd-run \
     --user \
+    --expand-environment=no \
     --unit="${unit}" \
     --slice="${slice}" \
     --description="virtdev project virtual machine: ${project}" \
+    --setenv="XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}" \
     --setenv="VIRTDEV_STOP_MONITOR_SOCK=$(runtime_monitor_sock "${project_directory}")" \
     --property="ExecStop=${virtdev_libexec_directory}/virtdev-stop-acpi ${project} \${MAINPID}" \
     --property="TimeoutStopSec=${VIRTDEV_STOP_TIMEOUT}" \
@@ -449,14 +405,14 @@ case "${classify}" in
     ;;
   "${lifecycle_backend_missing}")
     error 18 <<MESSAGE
-passt is not installed: ${unit} exit status ${exit_status}.
-Install passt and retry: pacman -S passt
+virtdev-net is not installed: ${unit} exit status ${exit_status}.
+Reinstall virtdev and retry: pacman -S virtdev-git
     virtdev-start ${project}
 MESSAGE
     ;;
   "${lifecycle_backend_failed}")
     error 19 <<MESSAGE
-passt failed to initialise: ${unit} exit status ${exit_status}.
+virtdev-net failed to initialise: ${unit} exit status ${exit_status}.
 The socket did not come up before QEMU was launched. Investigate:
     systemctl --user status ${unit}
     journalctl --user -u ${unit}
@@ -466,7 +422,7 @@ MESSAGE
     error 20 <<MESSAGE
 QEMU command not found: ${unit} exit status ${exit_status}.
 The netexec shim pre-flighted the QEMU binary and could not find it,
-so passt was never started. Install QEMU and retry:
+so the network backend was never started. Install QEMU and retry:
     pacman -S qemu-base
     virtdev-start ${project}
 MESSAGE
@@ -500,7 +456,7 @@ MESSAGE
     ;;
   "${lifecycle_qmp_unready}")
     error 13 <<MESSAGE
-QEMU did not reach a running state: ${unit} (passt or QEMU failed at launch).
+QEMU did not reach a running state: ${unit} (network backend or QEMU failed at launch).
 The unit became active, but QEMU did not answer QMP query-status. Investigate:
     systemctl --user status ${unit}
     journalctl --user -u ${unit}
@@ -514,30 +470,6 @@ Investigate: systemctl --user status ${unit}
 MESSAGE
     ;;
 esac
-
-# Close the firewall TOCTOU: the guard ran before the lock + systemd-run, so a
-# user-manager teardown in that window could have churned virtdev.slice's inode,
-# leaving this machine UNFILTERED behind the now-stale ruleset. Confirm it
-# actually sits under the frozen virtdev.slice; on mismatch error while
-# vm_started is still 0 so cleanup_failed_start stops the unit (fail CLOSED).
-# --unfiltered opted out of the lockdown entirely, so it skips this.
-if (( filtered )); then
-  # Read after lifecycle readiness, when systemd has populated ControlGroup.
-  filter_query_deadline=$(( BASH_MONOSECONDS + 5 ))
-  control_group=''
-  lifecycle_control_group_until control_group "${unit}" \
-    "${filter_query_deadline}" || true
-  if ! firewall_assert_unit_filtered "${control_group}"; then
-    error 21 <<MESSAGE
-host egress lockdown baseline changed during launch: ${project} is not filtered.
-virtdev.slice's cgroup inode churned between the pre-launch guard and unit
-activation (a user-manager restart?). The machine is being stopped to avoid
-running unfiltered. Re-apply the firewall and retry:
-    sudo virtdev firewall apply
-    virtdev-start ${project}
-MESSAGE
-  fi
-fi
 
 # Publish the running signal last and atomically.
 if ! lifecycle_publish_ready "${project_directory}" "${port}"; then

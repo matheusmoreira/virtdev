@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2154  # virtdev_bin_directory and passt_* provided by imported libraries
+# shellcheck disable=SC2154  # virtdev_bin_directory and network backend_* provided by imported libraries
 #
 # virtdev-maintain [--yes] [--no-provision] [--no-inventory] [--unfiltered]
 #
@@ -75,17 +75,16 @@
 #   13  system disk integrity check (qemu-img) failed
 #   14  home disk integrity check (qemu-img) failed
 #   15  base system generation file missing
-#   16  reserved (legacy passt bind-race diagnosis; no longer emitted)
+#   16  reserved (legacy network backend bind-race diagnosis; no longer emitted)
 #   17  virtdev-exchange helper not found (run 'make')
 #   18  Boot 1 exited abnormally (non-zero, non-143); reseal refused
 #   19  virtdev-exchange (renameat2 RENAME_EXCHANGE) swap failed
 #   20  failed to start the maintenance virtual machine (systemd-run)
-#   21  passt is not installed (Boot 1 activation)
-#   22  passt failed to initialise (Boot 1 activation)
+#   21  network backend is not installed (Boot 1 activation)
+#   22  network backend failed to initialise (Boot 1 activation)
 #   23  QEMU command not found (Boot 1 activation)
 #   24  Boot 2 (inventory) ended unclean; reseal refused to protect the base
-#   25  host egress lockdown baseline changed during launch (post-activation
-#       TOCTOU re-check failed); machine stopped, reseal refused
+#   25  network backend readiness lost during launch; machine stopped, reseal refused
 #   26  could not enumerate running project machines (user manager unreachable);
 #       reseal refused to protect the base — fail closed
 #   27  exchange occurred but its post-exchange durability sync failed
@@ -108,8 +107,6 @@
 #   77  SSH key not found — ssh_key_validate
 #   78  SSH key permissions too open — ssh_key_validate
 #   82  corrupt base generation file — generation_read_base
-#   88  host egress lockdown not active / stale baseline / wrong user —
-#       firewall_require (the pre-copy guard and maintenance_boot)
 #   103 guest SSH host identity missing or corrupt — ssh_host_identity_ensure
 #
 # Configuration via environment variables:
@@ -135,7 +132,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error lock arguments ssh project confirm terminal port qemu firewall runtime qmp lifecycle machine integer mount frozen-input diagnostic
+import error lock arguments ssh project confirm terminal port qemu network runtime qmp lifecycle machine integer mount frozen-input diagnostic
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_CACHE:="${XDG_CACHE_HOME:-${HOME}/.cache}/virtdev"}"
@@ -179,7 +176,7 @@ maintenance_project="${VIRTDEV_MACHINE_RUNTIME_DIR}"
 : "${XDG_CONFIG_HOME:="${HOME}/.config"}"
 
 # shellcheck disable=SC2034  # spec/companions read via nameref
-declare -A spec=([yes]=bool [no-provision]=bool [no-inventory]=bool [unfiltered]=bool)
+declare -A spec=([yes]=bool [no-provision]=bool [no-inventory]=bool [unfiltered]=bool [inspect]=value)
 # shellcheck disable=SC2034
 declare -A spec_short=([y]=yes)
 # shellcheck disable=SC2034
@@ -207,13 +204,12 @@ Install jq and retry: pacman -S jq
 MESSAGE
 fi
 
-# Network isolation (Phase 2). Resolved once here and consulted by
-# maintenance_boot, which gates BOTH Boot 1 (interactive) and Boot 2
-# (inventory) on the host egress lockdown. The maintenance virtual machine runs
-# in the 'wan' zone — it needs WAN for pacman -Syu, the base image it runs is
-# trusted, and it never needs the host or LAN; --unfiltered is maintain's own
-# bypass.
-maintenance_unfiltered="${flags[unfiltered]}"
+# Maintenance uses WAN; the compatibility escape hatch selects full.
+maintenance_zone=wan
+if (( flags[unfiltered] )); then
+  printf >&2 '%s\n' 'warning: --unfiltered is deprecated; maintenance uses the full zone.'
+  maintenance_zone=full
+fi
 
 # ── Hook resolution ─────────────────────────────────────────────────
 
@@ -300,16 +296,6 @@ maintenance_boot() {
   maintenance_shutdown_proven=0
   maintenance_submission_attempted=0
 
-  # Gate the launch on the host egress lockdown. This function backs BOTH
-  # Boot 1 and Boot 2, so the guard fires before each boot — if the
-  # firewall went down between them, Boot 2 refuses (fail-closed) before
-  # the reseal commit, leaving maintenance/ intact for a retry.
-  if [[ "${maintenance_unfiltered}" != "0" ]]; then
-    firewall_require --unfiltered || return $?
-  else
-    firewall_require || return $?
-  fi
-
   local pacman_cache="${VIRTDEV_CACHE}/pacman"
   if ! mkdir -p "${pacman_cache}"; then
     printf >&2 "Could not create maintenance package cache: '%s'\n" "${pacman_cache}"
@@ -337,7 +323,7 @@ maintenance_boot() {
     return 1
   fi
   # Nothing is submitted yet, so every leftover control is stale. The port is
-  # published only after SSH and the post-launch filtering proof succeed.
+  # published only after SSH and the post-launch backend proof succeed.
   if ! lifecycle_clean_unowned "${maintenance_project}"; then
     printf >&2 "Could not clear stale maintenance runtime controls: '%s'\n" \
       "${maintenance_project}"
@@ -366,7 +352,7 @@ maintenance_boot() {
   fi
 
   local maintenance_slice
-  maintenance_slice="$(firewall_slice_for wan)" || return $?
+  maintenance_slice="$(network_slice_for "${maintenance_zone}")" || return $?
   if [[ -z "${maintenance_slice}" ]]; then
     printf >&2 'Could not resolve the maintenance systemd slice.\n'
     return 1
@@ -374,9 +360,12 @@ maintenance_boot() {
 
   maintenance_terminal_proven=0
   maintenance_submission_attempted=1
+  local -a inspection_opt=()
+  [[ -z "${flags[inspect]:-}" ]] || inspection_opt=(--inspect "${flags[inspect]}")
   local submission_status=0
   systemd-run \
       --user \
+      --expand-environment=no \
       --unit="${unit}" \
       --slice="${maintenance_slice}" \
       --description='virtdev base system maintenance virtual machine' \
@@ -384,6 +373,8 @@ maintenance_boot() {
       "${virtdev_libexec_directory}/virtdev-netexec" \
           --runtime-dir "${maintenance_project}" \
           --forward "${maintenance_port}" \
+          --zone "${maintenance_zone}" \
+          "${inspection_opt[@]}" \
           -- \
           "${qemu_argv[@]}" \
     || submission_status=$?
@@ -441,46 +432,17 @@ MESSAGE
   fi
 }
 
-# maintenance_assert_filtered — post-launch firewall TOCTOU close (mirrors
-# virtdev-start). maintenance_boot's guard ran before systemd-run, so a
-# user-manager teardown in that window could churn virtdev.slice's inode and
-# leave the boot UNFILTERED behind the stale ruleset. Called once the unit is
-# active (both boots, on the SSH-up success path): assert the unit sits under
-# the frozen virtdev.slice, else stop it + clean up + abort (fail CLOSED, so
-# Boot 2 aborts before the reseal). --unfiltered opted out, so skips.
-maintenance_assert_filtered() {
-  [[ "${maintenance_unfiltered}" != "0" ]] && return 0
-  local control_group="" query_status=0
-  local -r proof_deadline=$(( BASH_MONOSECONDS + 5 ))
-  while (( BASH_MONOSECONDS < proof_deadline )); do
-    query_status=0
-    lifecycle_control_group_until control_group "${unit}" "${proof_deadline}" \
-      || query_status=$?
-    [[ -n "${control_group}" ]] && break
-    case "${query_status}" in
-      1) ;;
-      *) break ;;
-    esac
-    sleep 0.2
-  done
-  firewall_assert_unit_filtered "${control_group}" && return 0
+# Confirm the backend that accepted this boot still owns its SSH listener.
+maintenance_assert_network() {
+  runtime_network_ready "${maintenance_project}" "${maintenance_port}" && return 0
   if ! maintenance_stop_and_confirm; then
     error 29 <<MESSAGE
-Maintenance filtering proof failed, and the submitted VM could not be proven
-terminal. Runtime controls and staging were preserved for recovery:
-    ${maintenance_project}
-    ${maintenance_directory}
+The network backend stopped, and the maintenance unit could not be proven terminal.
+Runtime controls and staging were preserved: ${maintenance_project}
 MESSAGE
   fi
-  maintenance_cleanup_or_error 'Filtering-failure cleanup'
-  error 25 <<MESSAGE
-host egress lockdown baseline changed during maintenance launch: not filtered.
-virtdev.slice's cgroup inode churned between the pre-boot guard and unit
-activation (a user-manager restart?). The maintenance virtual machine was
-stopped to avoid running unfiltered. Re-apply the firewall and retry:
-    sudo virtdev firewall apply
-    virtdev-maintain
-MESSAGE
+  maintenance_cleanup_or_error 'Network-failure cleanup'
+  error 25 <<<'The maintenance network backend stopped. Restart maintenance to recover.'
 }
 
 maintenance_wait_ssh() {
@@ -819,13 +781,13 @@ ssh_key_validate "${VIRTDEV_SSH_KEY}"
 # Refuse to run if any project virtual machine is still alive: its QEMU holds
 # system/system.qcow2 open as a backing file, and reseal-swapping that file out
 # from under it corrupts the running delta (silent backing-file divergence). Alive
-# is read through the shared firewall_running_machine_units predicate — the single
-# source of "machine running" shared with the apply host-map guard — which reads
+# is read through the shared network_running_machine_units predicate — the single
+# source of "machine running" for this preflight — which reads
 # ActiveState by property, so a machine in `deactivating` (mid-shutdown via the
 # lockless ExecStop/poweroff routes, still holding the fd) still blocks the reseal.
 # The old `--state=active` filter missed that window (a LIVE-PROVEN corruption gap).
-# The firewall pins are excluded inside the helper.
-running_machines="$(firewall_running_machine_units systemctl --user)" \
+# Legacy network pins are excluded inside the helper.
+running_machines="$(network_running_machine_units systemctl --user)" \
   || error 26 <<MESSAGE
 Could not determine whether any project virtual machines are running (the user
 systemd manager was unreachable). Refusing to reseal the base while a machine might
@@ -959,16 +921,6 @@ system_disk="${maintenance_directory}/system.qcow2"
 home_disk="${maintenance_directory}/home.qcow2"
 nvram="${maintenance_directory}/nvram"
 
-# Enforce the host egress lockdown BEFORE the expensive base-image copy, so a
-# down lockdown fails fast instead of after a multi-GiB reflink copy.
-# maintenance_boot re-checks before each boot (Boot 2's re-verification gates
-# the reseal).
-if [[ "${maintenance_unfiltered}" != "0" ]]; then
-  firewall_require --unfiltered
-else
-  firewall_require
-fi
-
 printf >&2 "Copying sealed base images to: '%s'\n" "${maintenance_directory}"
 # --reflink=auto produces an instant COW clone on filesystems that
 # support reflinks (btrfs, XFS with reflink=1) and silently falls
@@ -1093,23 +1045,23 @@ lifecycle_wait_active "${unit}" "${maintenance_project}" 5 \
 activate_exit="${VIRTDEV_LIFECYCLE_EXIT_STATUS}"
 case "${activate_classify}" in
   "${lifecycle_ready}")
-    : # Unit is active. The firewall TOCTOU re-check fires after the SSH wait
+    : # Unit is active. The network TOCTOU re-check fires after the SSH wait
       # (below), NOT here: a boot that activates past this 5s classify deadline
       # falls through to the SSH wait, so anchoring the check there covers every
       # boot speed (mirrors Boot 2).
     ;;
   "${lifecycle_backend_missing}")
-    maintenance_cleanup_or_error 'Missing-passt cleanup'
+    maintenance_cleanup_or_error 'Missing-network backend cleanup'
     error 21 <<MESSAGE
-passt is not installed: ${unit} exit status ${activate_exit}.
-Install passt and retry: pacman -S passt
+network backend is not installed: ${unit} exit status ${activate_exit}.
+Reinstall virtdev and retry: pacman -S virtdev-git
     virtdev-maintain
 MESSAGE
     ;;
   "${lifecycle_backend_failed}")
     maintenance_cleanup_or_error 'Passt-initialization cleanup'
     error 22 <<MESSAGE
-passt failed to initialise: ${unit} exit status ${activate_exit}.
+network backend failed to initialise: ${unit} exit status ${activate_exit}.
 The socket did not come up before the virtual machine was launched.
 Investigate:
     systemctl --user status ${unit}
@@ -1121,7 +1073,7 @@ MESSAGE
     error 23 <<MESSAGE
 QEMU command not found: ${unit} exit status ${activate_exit}.
 The netexec shim pre-flighted the QEMU binary and could not find it,
-so passt was never started. Install QEMU and retry:
+so network backend was never started. Install QEMU and retry:
     pacman -S qemu-base
     virtdev-maintain
 MESSAGE
@@ -1155,11 +1107,11 @@ fi
 
 printf >&2 ' up.\n'
 
-# Close the firewall TOCTOU now that the unit is active (SSH up). Anchored here,
+# Close the network TOCTOU now that the unit is active (SSH up). Anchored here,
 # not in the immediate activation-success arm, so a boot that activates after the 5s
 # classify deadline still gets the inode re-check before the session runs
 # (mirrors Boot 2). Fails CLOSED on a mismatch (stop + error 25).
-maintenance_assert_filtered
+maintenance_assert_network
 
 if ! lifecycle_publish_ready "${maintenance_project}" "${maintenance_port}"; then
   if ! maintenance_stop_and_confirm; then
@@ -1330,7 +1282,7 @@ if [[ -n "${inventory_before}" ]]; then
     printf >&2 'Waiting for SSH...'
     if maintenance_wait_ssh; then
       printf >&2 ' up.\n'
-      maintenance_assert_filtered
+      maintenance_assert_network
       if ! lifecycle_publish_ready "${maintenance_project}" "${maintenance_port}"; then
         if ! maintenance_stop_and_confirm; then
           error 29 <<<'Boot 2 became ready, but readiness publication and terminal recovery both failed.'

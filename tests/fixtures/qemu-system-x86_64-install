@@ -2,6 +2,22 @@
 
 set -euo pipefail
 
+# Keep a real stream descriptor across exec into the shell fixture. The backend
+# can prove its connection without changing the fixture's progress/exit behavior.
+if [[ -z "${VIRTDEV_FIXTURE_CONNECTED:-}" ]]; then
+  exec python3 -c '
+import os, socket, sys
+for arg in sys.argv[2:]:
+    if arg.startswith("stream,id=net0,"):
+        path = arg.split("addr.path=", 1)[1].replace(",,", ",")
+        peer = socket.socket(socket.AF_UNIX); peer.connect(path)
+        os.set_inheritable(peer.fileno(), True)
+        break
+os.environ["VIRTDEV_FIXTURE_CONNECTED"] = "1"
+os.execv("/usr/bin/bash", ["bash", *sys.argv[1:]])
+' "${BASH_SOURCE[0]}" "$@"
+fi
+
 if [[ -n "${QEMU_ARGV_FILE:-}" ]]; then
   printf '%s\0' "$@" > "${QEMU_ARGV_FILE}"
 fi

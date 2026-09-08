@@ -8,12 +8,8 @@
 #
 #   PROJECT   Name of the project virtual machine
 #   PORT      Host-side SSH forwarding port
-#   STATUS    running | stopped | starting | stopping | unknown
-#   ZONE      Network zone of a running virtual machine, derived from its
-#             live systemd slice AND the host egress lockdown being active:
-#             a built-in (none | wan | lan | full) or a custom zone name;
-#             UNFILTERED (the lockdown is down, so the machine is not actually
-#             filtered); - (not confirmed running).
+#   STATUS    running | running-offline | stopped | starting | stopping | unknown
+#   ZONE      Launch zone, OFFLINE when the backend is unavailable, or - if stopped.
 #   GENERATION  Base generation the project was created against,
 #               or 'detached' for standalone projects
 #
@@ -23,7 +19,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error arguments project terminal port firewall
+import error arguments project terminal port network runtime
 
 # shellcheck disable=SC2034  # spec/companions read via nameref
 declare -A spec=()
@@ -69,35 +65,11 @@ for project in "${projects[@]}"; do
 done
 (( max_name += 2 ))
 
-printf "%-${max_name}s %-5s %-8s %-10s %s\n" 'PROJECT' 'PORT' 'STATUS' 'ZONE' 'GENERATION'
-printf "%-${max_name}s %-5s %-8s %-10s %s\n" '-------' '----' '------' '----' '----------'
+printf "%-${max_name}s %-5s %-15s %-10s %s\n" 'PROJECT' 'PORT' 'STATUS' 'ZONE' 'GENERATION'
+printf "%-${max_name}s %-5s %-15s %-10s %s\n" '-------' '----' '------' '----' '----------'
 
 declare -A project_states=()
 project_load_state project_states "${projects[@]}"
-
-# The host egress lockdown is global state, not per-project: query it once
-# here rather than forking systemctl per running row. A running machine is
-# only as filtered as the lockdown is up, so a down lockdown displays
-# UNFILTERED for every running machine. Use the SHARED firewall_is_active
-# predicate (holder active + the recorded base inode still matching the live
-# virtdev.slice) so the displayed state matches the launch guard exactly — a
-# bare is-active check would show a reassuring zone in the very window (a churned
-# base inode) the guard refuses to launch in.
-firewall_up=1
-firewall_is_active || firewall_up=0
-
-# zone_display <project> <running?0|1>
-# Derives the displayed zone from the live unit's Slice and the firewall state.
-# A stopped machine has no zone (-). A running machine with the lockdown down is
-# UNFILTERED (never a falsely reassuring zone name). Otherwise the shared
-# firewall_zone_of_slice maps the live slice to its zone (a stray/legacy/unknown
-# slice reads 'none', the most restrictive — matching the rebuild paths).
-zone_display() {
-  local -r project="${1}" running="${2}"
-  [[ "${running}" == "1" ]] || { printf -- '-'; return; }
-  [[ "${firewall_up}" == "1" ]] || { printf 'UNFILTERED'; return; }
-  printf '%s' "$(firewall_zone_of_unit "virtdev-${project}.service")"
-}
 
 for project in "${projects[@]}"; do
   project_directory="${VIRTDEV_HOME}/projects/${project}"
@@ -105,12 +77,17 @@ for project in "${projects[@]}"; do
 
   status="${project_states[${project}]}"
   port='-'
-  zone="$(zone_display "${project}" 0)"
+  zone='-'
   case "${status}" in
     running)
       status_color='fg=green'
       port="$(port_read_lenient "${project}")"
-      zone="$(zone_display "${project}" 1)"
+      zone="$(network_zone_of_unit "virtdev-${project}.service")"
+      if ! runtime_network_ready "${project_directory}"; then
+        status=running-offline
+        status_color='fg=yellow'
+        zone=OFFLINE
+      fi
       ;;
     stopped) status_color='fg=red' ;;
     *)       status_color='fg=yellow' ;;
@@ -141,7 +118,7 @@ for project in "${projects[@]}"; do
 
   printf "%-${max_name}s %-5s %s%-*s %-10s %s\n" \
     "${project}" "${port}" \
-    "${colored_status}" $(( 8 - ${#status} )) "" \
+    "${colored_status}" $(( 15 - ${#status} )) "" \
     "${zone}" \
     "${colored_generation}"
 done

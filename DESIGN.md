@@ -33,75 +33,36 @@ egress are explicit user policy rather than an absolute security boundary:
 projects start in zone `none`, and the user may grant `wan`, `lan`, `full`, or a
 custom host-port zone when the workload needs it. Policy failure is fail-closed.
 
-**Network backend:** virtdev uses passt as its network backend (`start` and
-`maintain` paths) with both host-translation paths disabled:
-`--map-host-loopback none` blocks the guest→host-loopback path (the one the
-old SLIRP gateway address exposed), and `--map-guest-addr none` blocks passt's
-host-global-address mapping.
+**Network backend:** every VM, including the installer, uses a per-VM rootless
+`virtdev-net` process. The static `no_std` executable uses liblinux for Linux
+syscalls, smoltcp for TCP/link control, and bounded datagram/echo pools. It owns
+all host sockets and admits complete protocol/address-family/endpoint keys
+before opening them. There is no TAP, SLIRP or alternate guest network path.
 
-**Phase 2 — host egress lockdown (deny-by-default, per-zone):** passt cannot
-filter by destination, so Phase 1 still left the guest able to reach the host's
-real LAN IP / `0.0.0.0` bindings (including the host's `sshd`) and the rest of
-the LAN. Phase 2 closes this with a **host-root nftables `inet virtdev` table**
-that filters the virtual machines' egress by destination, matched to the
-machines' systemd `--user` slice cgroups (`virtdev.slice` and below). Every
-machine launches into one of four built-in **zone** slices (or a custom host-hole
-zone) and is filtered accordingly: `none` (the default — nothing reachable but the
-host→guest SSH reply), `wan` (WAN only; host + LAN dropped via `fib daddr type
-local` and the private/link-local/CGNAT/multicast/broadcast sets), `lan` (host +
-LAN, no WAN), `full` (host + LAN + WAN).
-Host and LAN move together — the host is a LAN device, so "allow LAN, block
-host" is incoherent. The host→guest SSH forward survives in EVERY zone via a
-loopback-**destination** accept (`ip daddr 127.0.0.1`), not an interface match,
-because a guest→host-LAN-IP packet also routes via `lo` (an `oifname "lo"`
-accept would be a fail-open). See **VM Runtime → Host egress lockdown** for the
-full ruleset and rationale.
+Zones retain their public meanings: `none` allows only local configuration and
+host-initiated SSH; `wan` allows public non-host destinations; `lan` allows the
+host and existing private/link-local/CGNAT LAN ranges; `full` allows both. Custom
+zones add protocol-specific host ports. Built-ins retain disabled host-loopback
+mapping; custom host holes enable it before applying the base policy. Host
+classification queries the kernel, including publicly numbered local addresses.
+IPv4-mapped IPv6 addresses are normalized before admission and host connects.
 
-- **Zones (`--zone`, per invocation):** a machine starts in `none` (fully
-  locked) unless its host-side `zone` file or an explicit `--zone` says
-  otherwise. The four built-ins are `none` (nothing), `wan` (the internet; host
-  and LAN blocked), `lan` (host and LAN, no WAN), and `full` (host + LAN + WAN);
-  user **custom zones** add per-port host holes on a built-in base. The default
-  (no `--zone`, no `zone` file) is the most restrictive policy. The guest cannot
-  choose its own zone — the host picks it at start, and the `zone` file is
-  host-controlled.
-- **passt is a filter-correctness invariant, not only a rootlessness one:**
-  the match surface *is* passt's host sockets (passt is a userspace process in
-  the unit cgroup making ordinary host sockets). A future TAP backend would
-  move guest egress off them and silently void the ruleset — so passt is
-  load-bearing for the filter and must not be swapped without redesigning it.
-- **Single-user:** `socket cgroupv2` matches a uid-specific path, so
-  `virtdev firewall apply` derives and bakes the validated `SUDO_UID` user's
-  cgroup path. Protecting multiple users (one ruleset per user) is future work.
-- **Flush-resistant via `owner,persist`:** the table carries the `owner,persist`
-  flags and a resident holder (`virtdev-firewall.service`) keeps the owning
-  socket open, so another process's `flush ruleset` / `systemctl restart
-  nftables` SKIPS the table instead of wiping it — no reassert timer is needed.
-  The separate exposure is a `user@<uid>.service` teardown that churns
-  `virtdev.slice`'s inode (the frozen base match stops matching); the launch
-  guard catches it by comparing the live inode to the holder-recorded baseline
-  and fails CLOSED, and each launch re-verifies post-activation (see **Host
-  egress lockdown → staleness**).
+Unknown/invalid configuration, route-discovery failures, malformed frames and
+resource exhaustion fail closed. Link/address/route notifications terminate the
+backend and close admitted host sockets; QEMU remains offline until VM restart.
+Host-to-guest SSH replies are tied to the accepted connection and never grant
+new guest egress. Each VM has independent state and no shared flow authority.
 
-Remaining residuals (documented openly):
-
-1. **`install`-time guest→host**: the installer keeps SLIRP networking.
-   Accepted: the installer runs only official Arch Linux signed packages
-   (no AUR, no `makepkg`, no provisioning), so the threat window is very
-   short and the network exposure is similar to any OS installation.
-2. **Host-local-user access to socket files** (`network.sock`, `monitor.sock`,
-   `qmp.sock`, `console.sock`): mitigated by mode 0700 on the per-project
-   directory; outside the primary hypervisor-escape threat model but
-   documented for completeness. The QMP control socket is the same host-only
-   exposure class as the HMP monitor — the guest has no path to any of them.
+The host-controlled runtime directory has mode 0700. It contains the network,
+QMP, monitor and console sockets; none are exposed through guest devices. The
+backend accepts one QEMU stream and never reconnects to reuse old flow state.
 
 ---
 
 ## Architecture Overview
 
-The behavioral contract for the planned freestanding backend is tracked in
-[`network/CONTRACT.md`](network/CONTRACT.md). It preserves the shipped zone
-surface while separating future backend work from the temporary firewall.
+The backend behavior and release gate are tracked in
+[`network/CONTRACT.md`](network/CONTRACT.md).
 
 ### Two-Disk Design
 
@@ -145,7 +106,7 @@ project VM without modifying fstab.
 
 - Live environment (ISO): `systemd-networkd` + `systemd-resolved`, Quad9 DNS
 - Installed system: same stack, with `UseDNS=false` in the `[DHCPv4]` section
-  so the guest ignores the DNS server advertised over DHCP (by passt) and
+  so the guest ignores the DNS server advertised over DHCP and
   resolves via the fixed `systemd/resolved.conf.d/dns.conf` instead — Quad9 by
   default, set from an IPv4 or IPv6 literal in `VIRTDEV_INSTALL_DNS` at install
   time (`VIRTDEV_DNS` remains a compatibility alias)
@@ -475,10 +436,9 @@ QEMU flags of note:
 - `-machine q35` — modern PCIe machine type
 - `-drive if=pflash ...` — OVMF firmware; OVMF_CODE read-only, per-project NVRAM copy writable
 - `-netdev stream,id=net0,server=off,addr.type=unix,addr.path=<network.sock>` — connects QEMU to the
-  passt network backend via a UNIX socket. passt is started by the private `virtdev-netexec` exec shim
-  before QEMU, with host-translation paths disabled (`--map-host-loopback none`,
-  `--map-guest-addr none`) and a loopback-only SSH forward (`-t 127.0.0.1/<port>:22`).
-  `virtdev-install` keeps the original `-netdev user` (SLIRP) backend.
+  per-VM backend through its private Unix socket. The shared network argv disables
+  all virtio checksum/segmentation offloads and advertises MTU 1500. Installer,
+  project and maintenance paths all use the same constructor.
 - `-fw_cfg name=opt/virtdev/project,string=<name>` — injects the project name into the guest via QEMU firmware configuration; used for hostname setting. `validate_project_name` applies the stable 64-byte guest `HOST_NAME_MAX`; VM creation and launch separately check exact Unix-socket paths for the current `VIRTDEV_HOME`.
 - `-fw_cfg name=opt/virtdev/ssh_key,file=<path>` — SSH public key (install time)
 - `-fw_cfg name=opt/virtdev/timezone,string=<tz>` — timezone (install time)
@@ -537,236 +497,50 @@ removing sockets. A host SIGTERM may surface as a signal-derived status or as
 `virtdev-start` calls `reset-failed` before `systemd-run` to clear any residual
 state from a previous failed start.
 
-### Host egress lockdown (Phase 2 network isolation)
+### Per-VM networking and lifecycle
 
-The host-root nftables table introduced in the Threat Model is what makes a
-guest unable to reach the host or the LAN by default. Its mechanism lives
-entirely in the per-zone slice the machine launches into and a host-static,
-project-agnostic ruleset; the runtime path (`virtdev-start`, `virtdev-maintain`)
-stays rootless.
+The private Bash `virtdev-netexec` supervisor starts the static Rust backend,
+waits for `listening` on an inherited pipe, then starts QEMU. After the backend
+has installed the connected stream reactor it sends `connected`. Only this
+child owns the pipe writer. A diagnostic message or existing socket never
+proves readiness. `network.state` records the backend PID, kernel start ticks,
+state and SSH port; readers check live process identity and reject malformed
+or stale records. Project start combines that proof with QMP running state
+before atomically publishing `port`. Maintenance checks it after each SSH boot.
 
-**Slices.** Every machine launches with `--slice=` into one per-zone slice, all
-children of `virtdev.slice`. The four BUILT-IN zones, plus one
-`virtdev-<name>.slice` per custom zone (see **Custom zones** below):
+The supervisor remains systemd's main process and returns QEMU's exit status.
+Its children occupy the same unit. A backend death after readiness closes the
+sole Ethernet transport and leaves QEMU offline; status/list report
+`running-offline`. VM restart recreates all state. Startup failures are bounded
+and do not publish an SSH port. The `launch.phase` marker distinguishes reserved
+supervisor failures from identical numeric QEMU exit codes.
 
-```
-virtdev.slice                lockdown handle — EVERY machine is under it (base match)
-  virtdev-none.slice         no jump; the terminal drop is its policy (the secure default)
-  virtdev-wan.slice          WAN only (host + LAN dropped)
-  virtdev-lan.slice          host + LAN, no WAN
-  virtdev-full.slice         host + LAN + WAN
-  virtdev-<name>.slice       a custom zone: its base + per-port host holes
-```
+Systemd unit termination remains the authority for project/maintenance control
+cleanup. Direct installer cleanup additionally compares `network.owner` with
+`network.stopped`, which the supervisor publishes only after reaping both
+children. Missing proof after SIGKILL preserves installation state. The
+supervisor's TERM/KILL/reap path is bounded and treats unreadable process state
+as indeterminate.
 
-The slices are **shared across projects** — there is no per-project slice and no
-`systemd-escape`. Identity stays in the unit name `virtdev-<project>.service`
-(`stop`/`list`/`status` key off it). The zone vocabulary is the four built-ins
-plus the user's custom zones; custom names are held to a strict charset
-(`^[a-z][a-z0-9_]*$`, no dashes — a dash would nest the slice a level deeper and
-break the cgroup-level math), so there is still nothing to collide and nothing to
-escape. `firewall_slice_for <zone>` (in `lib/virtdev/firewall`) is the **single**
-helper producing these names; `virtdev-start`, `virtdev-maintain`, and the ruleset
-generator all call it, so a launch path cannot silently forget `--slice` and
-escape the baseline. `maintenance` launches into `virtdev-wan.slice` (it needs WAN
-for `pacman -Syu`; the base image is trusted and needs no host/LAN).
+DHCPv4 leases `10.0.0.2/24`, gateway `10.0.0.1`, MTU 1500 for one hour; IPv6 RA
+supplies `fd00:7664::/64` via `fe80::1`, with SLAAC and NDP. TCP shares one
+smoltcp interface with local control traffic. UDP maintains connected host
+sockets, one full-datagram reassembly slot and one reply slot, including IPv4
+and IPv6 fragmentation. Echo uses unprivileged Linux ping sockets with bounded
+pending sequences. UDP refusal/unreachable/MTU errors are translated back to
+valid guest ICMP/ICMPv6 quotes. See the backend guide for packet-form limits.
 
-Because nft resolves a `socket cgroupv2 "path"` to a cgroup **inode at load
-time**, a referenced slice must exist when the ruleset loads — but a
-started-but-EMPTY systemd slice has no cgroup directory. So each nft-referenced
-zone (`wan`, `lan`, `full`, and every custom zone) carries a **resident pin**:
-`virtdev-firewall-pin@<zone>.service`, a `--user` `sleep infinity`
-(`Restart=always`) launched into the slice by `apply`, which also **reconciles**
-— a pin whose zone no longer exists is disabled, so a removed custom zone leaves
-no immortal unit. The pins hold the relaxation slices and their parent
-`virtdev.slice` present with stable inodes for the firewall's lifetime.
-`virtdev-none.slice` needs no pin (no rule references it). **Linger is required**
-so the user manager, pins, and slices run boot→shutdown.
+Zone files are read as bounded complete text from the user's config directory;
+there is no root manifest or reload service. Each backend retains its policy
+for its lifetime. `virtdevnet-<zone>.slice` records the launch zone for display
+and rebuilds, outside the old firewall's `virtdev.slice`. Slices confer no
+network admission authority. The compatibility `--unfiltered` option selects
+`full` through the same backend.
 
-**Ruleset.** `bin/virtdev-firewall` generates one fixed dual-stack `inet
-virtdev` table (no per-project content; illustrative):
-
-```
-table inet virtdev {
-  flags owner, persist                 # held by the resident holder; flush-resistant
-  set lan_v4 { type ipv4_addr; flags interval; elements = { <private/CGNAT/mcast/bcast> } }
-  set lan_v6 { type ipv6_addr; flags interval; elements = { fc00::/7, fe80::/10, ff00::/8 } }
-  chain output {
-    type filter hook output priority 0; policy accept;
-    socket cgroupv2 level 4 "user.slice/user-<uid>.slice/user@<uid>.service/virtdev.slice" jump virtdev_machines
-  }
-  chain virtdev_machines {
-    ip  daddr 127.0.0.1 accept          # passt's SSH-forward reply (loopback DEST, every zone)
-    ip6 daddr ::1       accept          #   (gains `ct state established` once a host-hole zone exists)
-    socket cgroupv2 level 5 "…/virtdev.slice/virtdev-wan.slice"  jump zone_wan
-    socket cgroupv2 level 5 "…/virtdev.slice/virtdev-lan.slice"  jump zone_lan
-    socket cgroupv2 level 5 "…/virtdev.slice/virtdev-full.slice" jump zone_full
-    socket cgroupv2 level 5 "…/virtdev.slice/virtdev-gdb.slice"  jump zone_gdb   # a custom zone
-    drop                                # none + strays: deny by default
-  }
-  chain zone_none { drop; }
-  chain zone_wan  { fib daddr type local drop; ip daddr @lan_v4 drop; ip6 daddr @lan_v6 drop; accept; }
-  chain zone_lan  { ip daddr @lan_v4 accept; ip6 daddr @lan_v6 accept; fib daddr type local accept; drop; }
-  chain zone_full { accept; }
-  chain zone_gdb {                      # custom: base wan + a hole to host:1234
-    fib daddr type local meta l4proto { tcp, udp } th dport 1234 accept
-    jump zone_wan
-  }
-}
-```
-
-The generator emits the four built-ins as reusable base chains
-(`zone_none/wan/lan/full`) plus one `zone_<name>` per custom zone, with a uniform
-`jump zone_<z>` dispatch for every slice-owning zone (built-in relaxation +
-customs). The cgroup `level` numbers above (4 for the base, 5 for the zones)
-illustrate the standard layout but are not hard-coded — the generator derives them
-from the constructed base path's depth, so the level can never disagree with the
-actual cgroup depth. Properties: dropping on `daddr` with no L4 qualifier is
-**all-protocol** for free; one `inet` table is **dual-stack** for free; `fib daddr
-type local` solves the host's own addresses without enumeration; the
-**loopback-destination** accept (not `oifname "lo"`) preserves the host→guest SSH
-forward in every zone without accepting guest→host-LAN-IP (which also routes via
-`lo`). That accept is **conntrack-free when no host-hole zone exists**, so a
-`notrack`-on-`lo` rule in the user's firewall cannot break `virtdev-ssh`; defining
-a host-hole zone narrows it to `ct state established` (so a guest-INITIATED new
-loopback flow falls through to the per-port holes instead of being blanket-accepted)
-and from then on virtdev-ssh DOES depend on loopback conntrack. The narrowing is
-safe because passt always `connect(2)`s for guest flows — the host-side packet is
-SYN-first → `ct new` → gated by the zone — so only the SSH-reply leg (passt as the
-accepting server) is `established`. The base match is on `virtdev.slice` and
-catches every machine by ancestry (scoped: descendants only, nothing outside —
-verified); `none` machines and anything unrecognised hit the terminal `drop`
-(fail-closed).
-
-**Custom zones.** A custom zone is a user-authored file
-`~/.config/virtdev/zones/<name>` declaring a `base` (a built-in) and one or more
-`port <number> <proto...>` host holes — e.g. `base wan` + `port 1234 tcp udp`. It
-extends the built-in set with a narrow, scoped hole to a HOST service (the
-motivating case: a guest driving a host gdbserver) without opening the whole
-LAN/WAN. Each hole becomes `fib daddr type local … th dport <port> accept` (so it
-reaches the service however it binds — loopback or the host's LAN IP), and a
-launch into that zone flips passt's host-loopback map on (the map is
-all-or-nothing, so the PER-PORT limit is nft's; the guest reaches host services at
-its default gateway). The per-port limit holds only for `base none`/`base wan`,
-whose chains drop the host after the holes; `base lan`/`base full` accept all
-host-destined traffic, so on those bases the holes are inert and the guest reaches
-the WHOLE host loopback (the zone is still marked `hostmap=1`) — by design, since
-`lan`/`full` already mean host-reachable. Use `none`/`wan` for a scoped per-port
-hole. The files commit to dotfiles — author once, `git`, reuse.
-**`apply` is the ONLY context that reads the user's `zones/` config** (root, via
-`SUDO_UID` + the user's home; constructed, never searched). It validates every
-file up front (a malformed one aborts apply, exit 89), then — only after the
-holder load wins — writes the realized set to `/etc/virtdev/firewall/zones`
-(`<name> <needs-hostmap>`, atomic). The rootless launch and `list`/`recreate`/
-`upgrade` read that manifest; the holder derives its cgroup-dir wait-set from the
-installed ruleset; none of them read the user's config, so the dynamic set has a
-single root-owned source of truth. Selecting a zone that isn't applied refuses
-(`virtdev-start` exit 22, "run apply") rather than launching into an empty slice
-that silently locks. A custom zone is a deliberate, documented breach of host
-isolation: driving a host service grants the untrusted guest whatever that service
-permits (gdbserver = host code-exec).
-
-Adding or loosening a hole is safe to `apply` live; **removing the LAST host-hole
-zone is not, while a machine still runs in one.** passt's host-loopback map is fixed
-at machine launch and `apply` never touches running machines (it restarts only the
-holder and the pins), so the nft loopback accept un-narrows (its `ct state
-established` gate exists only while some host-hole zone does — see below) out from
-under a machine whose passt map is still wide open, widening it from its declared
-port to **every** host loopback port. So `apply` **refuses** (exit 100) when the new
-zone set has no host-hole zone but a machine is still running with its passt map
-open, naming the machines to `virtdev stop` first; nothing is changed on refusal.
-"Map open" is read from each running machine's **own** `ExecStart` — it carries
-`--allow-host-loopback` iff the launch opened the map — which is the authoritative
-per-machine signal: systemd-owned (the guest cannot forge it) and INDEPENDENT of
-`firewall/zones`, so a lost or stale manifest cannot blind the guard, and an
-`--unfiltered` machine (map never opened) is correctly not counted. Running machines
-are enumerated through the shared `firewall_running_machine_units` predicate, which
-counts `active` AND `deactivating` (a machine mid-shutdown still holds its map open)
-— the same predicate `virtdev-maintain`'s reseal preflight uses. Removing a
-*non-last* hole keeps the gate (the machine that lost its hole fails *closed*), and
-removing the last one with no such machine running just proceeds. If the
-enumeration itself cannot reach the user manager, `apply` fails closed (exit 102,
-nothing changed) rather than reading the empty result as "no machines running".
-
-**Apply (root, one-time).** `virtdev firewall apply` (no sudo) **self-elevates**:
-run rootless it re-execs `sudo <self> apply --virtdev-home <VIRTDEV_HOME>`,
-forwarding the invoking user's `VIRTDEV_HOME` explicitly across the sudo boundary
-(sudo strips the env), so the no-sudo form is the cleanest invocation. A direct
-`sudo virtdev firewall apply` also works — with no flag it falls back to the
-default home built from the user's home dir. Either way apply requires **linger**
-(exit 98; never enables it silently), validates `SUDO_UID` (numeric > 0; refuses
-bare root, never bakes a guessed uid/path), **copies** (never symlinks) the
-holder unit → `/etc/systemd/system` and the `--user` pin template →
-`/etc/systemd/user` (the split is user-vs-system, NOT by file extension), starts
-the pins AS THE USER (so the zone cgroups exist), **constructs** the cgroup base
-path from the validated uid (never searches the user-writable cgroup tree),
-generates to a temp file on the same filesystem, validates it with `nft -c` **in a
-throwaway network namespace** (`unshare --net`: on a re-apply the live `inet
-virtdev` is owner-held by the running holder, so a plain `nft -c` of the ruleset's
-`destroy`/recreate is rejected `EPERM`; a fresh netns has no such table, while
-cgroup2 paths still resolve — so the pins must be up first), atomically
-`rename(2)`s it over `/etc/virtdev/firewall/nft`, and restarts the holder. The
-atomic install means an interrupted apply leaves the prior good ruleset intact.
-The ruleset is project-agnostic, so a project created later is covered
-immediately — no re-apply.
-
-To serialize against a concurrent `virtdev start`, apply takes the invoking
-user's **rootless lock** (`firewall_lock_user` opens the SAME
-`${VIRTDEV_HOME}/lock` the launches hold) around its running-machine scan, the
-holder reload, and the manifest write — the structural close of the start-vs-apply
-race (a launch must not read the old manifest, open passt's map, then have apply's
-reload un-narrow the loopback under it). This is the ONLY reason apply needs the
-user's `VIRTDEV_HOME` (forwarded via `--virtdev-home`): solely to LOCATE that lock,
-never for a security decision — every security input still derives from `SUDO_UID`,
-so a wrong/forged home only skips coordination (fail-safe). Timing out (60 s) is
-exit 101. The realized-zone manifest `/etc/virtdev/firewall/zones` is published
-**lockstep** with the ruleset: apply removes it BEFORE the holder restart and
-(re)writes it only after the restart confirms a successful load, enforcing
-"`firewall/zones` exists ⟺ the loaded ruleset was published by a COMPLETED apply".
-Any outcome that loads the new ruleset but skips the rewrite (a crash in the
-restart→write window, or an exit-95 abort whose holder self-heals via
-`Restart=on-failure`) therefore stays fail-CLOSED — the manifest is absent, so
-custom zones refuse with "run apply" and built-ins fall to the legacy floor — until
-the rewrite completes.
-
-**Holder.** One resident unit, `virtdev-firewall.service` (root, `Type=notify`),
-loads the ruleset into the `owner,persist` table via an `nft -i` include and
-holds the owning socket open. While it runs the table is **owned**, so another
-process's `flush ruleset` SKIPS it — no reassert timer is needed. At start it
-derives the uid + cgroup base from the installed ruleset, waits for the
-pin-backed cgroup dirs to appear (exit 99 on timeout → guard reads down → fail
-CLOSED; also resolves boot ordering, since a system unit cannot `After=` a
-`--user` unit), loads + verifies the table, and records `<uid>
-<virtdev.slice-inode>` to `/etc/virtdev/firewall/cgroupv2` atomically. Recording the
-inode it actually froze against means a reboot re-records and never bricks the
-guard.
-
-**Launch guard + staleness.** `firewall_require` (in `lib/virtdev/firewall`)
-runs before every launch and refuses (exit 88) unless the shared
-`firewall_is_active` holds — the holder is exactly `active` AND the live
-`virtdev.slice` inode still equals the recorded baseline (built from the
-RECORDED uid, so `status`/`list` run by any user report truth) — AND the caller
-IS the firewall's uid. No `nft list` (root-only); the `owner,persist` holder
-asserts the table transitively. It queries the **system** manager (the firewall
-is a system unit; the guests are `--user` units). `--unfiltered` bypasses it
-with a loud warning. The guard is local to `virtdev-maintain` too, firing before
-**both** its boots. The remaining exposure is a `user@<uid>.service` teardown
-(`systemctl restart user@<uid>`, manager OOM, reboot) that recreates
-`virtdev.slice` with a NEW inode — the frozen base rule then stops matching. A
-teardown kills all running machines, so the exposure is strictly *new launches*:
-the inode check catches them (fail CLOSED), and each launch additionally
-re-verifies post-activation — it reads the launched unit's live `ControlGroup`,
-walks to its `virtdev.slice` ancestor, and compares the inode to the recorded
-baseline (`firewall_assert_unit_filtered`), tearing the unit down on a mismatch
-(`virtdev-start` exit 21 / `virtdev-maintain` 25) to close the
-guard→`systemd-run` TOCTOU.
-
-**Migration:** no reseal or generation bump, but `apply` is now mandatory before
-launches (the guard reads `/etc/virtdev/firewall/cgroupv2`, which only the holder
-writes). When the new ruleset first loads, a machine still in an OLD slice name
-matches no zone jump and falls to the terminal `drop` (loses all network) until
-relaunched — fail CLOSED; `recreate`/`upgrade` relaunch to migrate it.
-
----
+`virtdev inspect` receives versioned complete-frame datagrams and optionally
+writes a size-capped PCAP. Captures include directions, denial outcomes and
+loss counts. The backend makes one nonblocking observation attempt per frame;
+a stalled collector cannot grow queues, stall forwarding or widen admission.
 
 ## Concurrency and Locking
 
@@ -785,7 +559,7 @@ caches, and host publication targets remain independent. Stable lock files
 survive deletion of the protected data.
 
 Store locks use fd 9. A compatibility lock on `${VIRTDEV_HOME}/lock` uses
-fd 7 so the current firewall apply path remains coordinated. Cache operations
+fd 7 for compatibility with older clients. Cache operations
 use fd 8. Download publication uses fd 6 and a per-canonical-target
 `transfer-target-<sha256>.lock`. `virtdev-iso` and `virtdev-nuke` therefore
 cannot mutate the same build tree concurrently, and two downloads cannot
@@ -862,14 +636,13 @@ actual location. PKGBUILD installs `lib/virtdev/*` as a sibling of
 | `mount` | locate containing and nested mounts before recursive operations | none (caller-supplied) |
 | `machine` | resolve project and maintenance machine targets into explicit kind, unit, data-root, and runtime-root descriptors; owns authoritative single-machine state mapping and fail-closed predicates | 2, 3 (returned) |
 | `project` | enumerate projects and enforce ordinary-project data operations (`project_require_ordinary`, batch state, generation and detached-state readers); compatibility state predicates delegate to `machine` | 3, 82 |
-| `runtime` | single source of truth for a machine's ephemeral host-side artifacts — the monitor/console/passt/qmp sockets, atomic `port` readiness signal, and `launch.phase` exit-provenance marker | none |
+| `network` | Bounded rootless zone configuration, immutable backend policy argv, zone slice naming and live-machine enumeration | 83, 84, 86 |
+| `runtime` | single source of truth for a machine's ephemeral host-side artifacts — the monitor/console/network/qmp sockets, atomic `port` readiness signal, `launch.phase` provenance, and backend identity/termination records | none |
 | `lifecycle` | nonterminating machine lifecycle service: activation/QMP readiness with unit ownership checks, atomic readiness publication, terminal proof, and fail-closed runtime cleanup; callers map structured statuses to CLI exits | structured return statuses |
 | `recreate-result` | stable recreate results and phase/state mappings shared with orchestrators | 20–29 |
 | `stop-result` | shared stopped-with-incomplete-cleanup result | 7 |
-| `passt` | passt network backend constructor helpers (`passt_command`, `passt_socket_clean`); single source of truth for passt flags | 83, 84, 86 |
 | `qemu` | shared QEMU argv construction; the network-isolation security boundary keeping `start` and `maintain` flags byte-identical | none |
 | `qmp` | bounded, transport-only QMP client (`qmp_query_running_once`, `qmp_query_running`, `qmp_wait_shutdown`, `qmp_quit`); lifecycle ownership decisions remain outside the transport | none |
-| `firewall` | host egress lockdown policy single-source-of-truth (`firewall_slice_for`, `firewall_zone_of_slice`, `firewall_zone_default`, `firewall_require`, `firewall_is_active`, `firewall_assert_unit_filtered`, `firewall_zone_valid`, `firewall_zones`) + zone/destination-set constants. Root-only ruleset generation and apply live in `bin/virtdev-firewall`, not here | 88 |
 | `confirm` | interactive confirmation prompts (`confirm_word`, `confirm_proceed`) | none (caller-supplied) |
 | `terminal` | terminal-aware output via terminfo/tput (`terminal_init`, `terminal_write`, `terminal` array); lazy-inits on first `terminal_write` call using the color mode from `arguments_parse` | none |
 
@@ -967,7 +740,6 @@ during a maintenance session.
 | `virtdev-recreate` | Backup, destroy, recreate, optionally provision, and restore in one command |
 | `virtdev-upgrade`  | Back up all projects, maintain the base, rebuild all projects on the new base |
 | `virtdev-detach`   | Convert a project's delta images into standalone images, removing base dependency |
-| `virtdev-firewall` | Generate / apply / status of the host egress lockdown (`apply` is root; `status` is rootless) |
 
 ---
 
@@ -1053,7 +825,7 @@ ${XDG_RUNTIME_DIR}/virtdev/locks/
     previous             displaced target retained for open-handle safety
 
 ${VIRTDEV_HOME}/
-  lock                  compatibility lock for firewall coordination
+  lock                  compatibility lock for older clients
   move.transaction      durable exact source/target journal for move recovery
   move.transaction.tmp.<pid>  move-journal publication temporary
   transactions/         private workflow transaction directories (mode 0700)
@@ -1082,6 +854,9 @@ ${VIRTDEV_HOME}/
     nvram
     guest-contract      copy of the sealed-base marker
   projects/maintenance/  transient maintenance virtual machine runtime directory (mode 0700)
+    network.state        backend PID/start ticks, state and SSH port
+    network.owner        supervisor identity before any child starts
+    network.stopped      matching identity after both children are reaped
     port                 hardcoded port 2222
     monitor.sock         QEMU HMP monitor socket (present while maintenance virtual machine is running)
     qmp.sock             QEMU QMP control socket (present while maintenance virtual machine is running)
@@ -1192,31 +967,9 @@ on the same filesystem, checks mounts again, and performs privileged deletion
 only inside that locked directory. `virtdev-destroy` and `virtdev-nuke` also
 refuse nested mounts and restrict recursive removal to one filesystem.
 
-The host egress lockdown (Phase 2) stores root-owned state outside
-`${VIRTDEV_HOME}`, established by `sudo virtdev firewall apply`:
-
-```
-/etc/virtdev/firewall/
-  nft                     generated nftables ruleset (not shipped; mode 0644).
-                          Loaded by the holder below; regenerated atomically.
-  cgroupv2                "<uid> <virtdev.slice-inode>" recorded by the holder
-                          post-load; the launch guard's staleness reference.
-  zones                   realized-zone manifest ("<zone> <needs-hostmap>" per
-                          line); published by apply after the holder load wins.
-/etc/systemd/system/      admin copy written by `virtdev firewall apply`
-  virtdev-firewall.service          resident owner,persist holder (Type=notify); is-active signal
-/etc/systemd/user/        admin copy of the --user pin template
-  virtdev-firewall-pin@.service     sleep-infinity pin, one instance per relaxation zone
-/usr/lib/systemd/{system,user}/  package copies of the holder + pin (shipped by PKGBUILD)
-
-systemd --user slices (shared per zone; the pins keep the relaxation zones resident):
-  virtdev.slice                     lockdown handle (every machine is under it)
-  virtdev-none.slice                the secure default (no rule; terminal drop)
-  virtdev-wan.slice                 WAN only (pinned)
-  virtdev-lan.slice                 host + LAN, no WAN (pinned)
-  virtdev-full.slice                host + LAN + WAN (pinned)
-  virtdev-<custom>.slice            custom host-hole zone (base + per-port holes; pinned)
-```
+Networking creates no host-root state. New units use `virtdevnet-<zone>.slice`
+for zone display; older slice names remain recognizable when rebuilding old
+machines. Legacy service retirement is documented in `network/MIGRATION.md`.
 
 `virtdev-backup` consults `projects/<name>/manifest` under
 `${VIRTDEV_HOME}` first, falling back to the same relative path
@@ -1313,25 +1066,11 @@ there is no silent shadowing when both files exist.
   encryption adds complexity without matching a real adversary. The
   manifest is literal (`--files-from`) to keep the contract auditable.
 
-- **Network isolation residuals.** The passt backend (`start` and `maintain`
-  paths) blocks guest→host via passt's two translation shortcuts
-  (loopback-via-gateway and host-global-address), and the Phase 2 host egress
-  lockdown (see VM Runtime → Host egress lockdown) drops guest→host (real LAN
-  IP / `0.0.0.0`-bound services, including `sshd`) and guest→LAN by default
-  across all protocols and both families. The following remain:
-
-  - **The lockdown is opt-in to install.** It is inactive until
-    `sudo virtdev firewall apply` runs (the launch guard refuses to start until
-    then, override `--unfiltered`). The `owner,persist` table + resident holder
-    make it flush-resistant (an external `flush ruleset` / `systemctl restart
-    nftables` SKIPS it). A `user@<uid>.service` teardown churns the base inode;
-    the guard fails CLOSED on the mismatch and each launch re-verifies
-    post-activation. Multi-user hosts are not yet covered (the match is
-    uid-specific).
-  - **`install`-time guest→host**: `virtdev-install` keeps the original
-    `-netdev user` SLIRP backend (accepted: short window, official signed
-    repositories only, no untrusted code running during install). The
-    installer does not pass through the egress lockdown.
-  - passt crashing **mid-session**: the guest loses networking; the
-    systemd unit continues (QEMU is the main process). No health
-    supervision — notice and restart the virtual machine.
+- **Network limits.** State is deliberately bounded: 16 TCP flows (one reserved
+  for SSH), 16 UDP peers, a fixed echo pool, and one fragmented UDP assembly.
+  Exhaustion drops new traffic; it cannot grant broader access. External echo
+  requires the host's unprivileged ping-socket policy. IPv4 options, IPv6
+  extension chains other than the UDP fragment header, and fragmented external
+  echo are currently rejected. Multicast payload forwarding and per-domain policy are not exposed.
+  Host route changes take the backend offline until VM restart. These are
+  availability and compatibility limits; denied traffic has no fallback path.

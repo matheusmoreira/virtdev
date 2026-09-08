@@ -14,7 +14,7 @@ network_zone_name_valid() {
   local -r name="${1:-}"
   # LC_ALL=C so [a-z] is byte-wise ASCII, not locale-collated: under e.g.
   # en_US.UTF-8 a bare [a-z] also matches accented letters (café), which would
-  # then produce an invalid slice/chain name and brick apply at nft -c.
+  # then produce an invalid zone or slice name.
   local LC_ALL=C
   [[ "${name}" =~ ^[a-z][a-z0-9_]*$ && "${#name}" -le "${network_zone_name_max}" ]]
 }
@@ -114,7 +114,7 @@ network_zone_parse() {
   return 0
 }
 
-# Resolve once into immutable argv before submitting the VM. A running backend
+# Resolve once into immutable argv before starting QEMU. A running backend
 # keeps this policy until restart, so editing a zone never alters existing flows.
 network_zone_command() {
   local -n _nz_command="${1}"
@@ -211,4 +211,3 @@ network_running_machine_units() {
   done < <(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /\.service$/) { print $i; break } }' <<<"${raw}")
   return 0
 }
-

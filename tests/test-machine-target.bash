@@ -120,7 +120,7 @@ done
 
 export SYSTEMCTL_ACTIVE_STATE=active
 if [[ "$(machine_state maintenance)" != running \
-      || "$("${repository}/bin/virtdev-status" maintenance)" != running ]]; then
+      || "$("${repository}/bin/virtdev-status" maintenance)" != running-offline ]]; then
   printf 'maintenance target did not share authoritative state mapping\n' >&2
   exit 1
 fi

@@ -1,10 +1,10 @@
-# Linux network backend development
+# Linux network backend
 
 `network-linux` is the `no_std`, allocation-free host transport for the
 replacement backend. It uses `network` for the guest packet stack and
-`liblinux` for socket and epoll system calls. It has a freestanding development
-executable and a bounded QEMU Unix stream reactor. It has no installed launcher
-integration yet.
+`liblinux` for socket and epoll system calls. It has a freestanding executable
+and a bounded QEMU Unix stream reactor. `make install`
+installs it with the supervisor used by every VM launch path.
 
 The Cargo path dependency expects `liblinux` beside the virtdev checkout:
 
@@ -49,7 +49,9 @@ network/target/debug/virtdev-net --socket="$runtime_dir/network.sock" \
 
 This grants one exact development destination; without `--allow-tcp` it denies
 all new TCP connections. `--allow-udp=address:port` independently grants UDP;
-IPv6 endpoints use `[address]:port` for either protocol. It is not a production zone configuration. The local DHCPv4 service offers `10.0.0.2/24`, gateway `10.0.0.1`,
+IPv6 endpoints use `[address]:port` for either protocol. These are development
+grants; installed launches use zones. The local DHCPv4 service offers
+`10.0.0.2/24`, gateway `10.0.0.1`,
 MTU 1500 and a one-hour lease. Static configuration also works. Connect QEMU
 using `-netdev stream,id=net0,server=off,addr.type=unix,addr.path=...`. Preserve
 the complete virtio MTU/offload arguments from `lib/virtdev/qemu`.
@@ -59,8 +61,13 @@ plus socket/frame state and separate kernel socket buffers. It waits at most
 30 seconds for its first QEMU connection, closes the listener once connected,
 and exits on EOF, malformed framing or fatal reactor errors. Normal Linux
 SIGTERM terminates the process and closes its descriptors. It never reconnects
-or shares a previous VM's flow state. Startup diagnostics are not the installed
-launcher's readiness/ownership protocol.
+or shares a previous VM's flow state. The installed supervisor receives
+`listening` and `connected` over a
+private inherited `--ready-fd` pipe. It records PID/start ticks in `network.state`
+and verifies those before SSH-port publication. The supervisor is systemd's
+main process; QEMU and the backend remain in the same unit. Backend death keeps
+QEMU running offline. Host link/address/route changes also take the backend
+offline, conservatively revoking existing admissions; restart the VM to recover.
 
 Binding never unlinks an existing path. After this process and its QEMU peer
 have exited, the owner of the private directory can remove it. The backend
@@ -82,7 +89,7 @@ Binding preserves existing listeners. One TCP slot is reserved from guest egress
 while SSH is enabled; host ingress shares the bounded TCP pool and the same
 interface, deadlines, backpressure and half-close handling. Replies require the
 complete accepted flow identity and grant no guest-initiated host permission.
-These diagnostics still do not constitute installed launcher readiness.
+Diagnostic port output is separate from the inherited readiness pipe.
 
 ## Echo and network errors
 
@@ -107,7 +114,7 @@ or `--host-port=5353:udp` options represent a custom zone's host holes on that
 base. The pool allows at most 128 protocol/port entries (64 dual-protocol lines).
 Unknown zones, invalid ports and mixed zone/development grants fail startup.
 
-Classification preserves the current firewall's LAN prefix sets and asks Linux
+Classification preserves the public zone policy's LAN prefix sets and asks Linux
 for the selected destination route's `RTN_LOCAL` classification. Publicly
 numbered host addresses therefore remain host destinations. Lookup failure
 fails closed. The existing built-in host-loopback map remains disabled; custom
@@ -118,7 +125,8 @@ The backend subscribes to host link/address/route changes before admission. A
 change closes the session and requires a restart, so existing admitted flows
 cannot keep access under changed host routing. The QEMU guest remains offline.
 This conservative restart behavior also applies to unrelated host link events.
-Project zone-file precedence and installed launcher integration remain pending.
+The installed launcher resolves project defaults and custom files through
+`lib/virtdev/network`, then the supervisor passes a complete policy to the backend.
 
 ## IPv6 and datagrams
 
@@ -138,12 +146,15 @@ proxy or unconditional DNS exception is present.
 One 65,535-byte assembly and one 65,535-byte reply buffer are reserved per VM.
 Out-of-order IP fragments assemble for at most 30 seconds. Overlaps abort the
 assembly; competing fragmented identities drop while the slot is occupied.
-Host replies are fragmented to the 1500-byte guest MTU, including IPv6 fragment
-headers. Empty datagrams stay empty, and oversized kernel receives are rejected
+Guest IPv4 DF and unfragmented IPv6 datagrams forbid host fragmentation and
+receive a path-MTU error when needed. Reassembled datagrams may fragment on
+smaller host paths. Host replies are fragmented to the 1500-byte guest MTU,
+including IPv6 fragment headers. Empty datagrams stay empty, and oversized kernel receives are rejected
 as whole datagrams. Host UDP sends make one nonblocking atomic attempt; a
 congested socket loses the complete datagram and increments the drop counter.
 An unread QEMU stream suppresses UDP receive interests while expiry continues.
-IPv4 options and IPv6 extension chains preceding UDP are currently rejected.
+IPv4 options and IPv6 extension chains other than the UDP fragment header are
+currently rejected.
 
 ## Driving the reactor
 
@@ -258,7 +269,7 @@ must complete within the connect timeout (default 30 seconds), and flows with
 no forwarded data or close progress expire after the idle timeout (default
 300 seconds). Dropping the proxy closes its host descriptors.
 
-## What is verified and what comes next
+## Verification
 
 The tests run without a VM or firewall changes. They connect an in-memory
 smoltcp guest interface to the proxy and use real Linux loopback TCP on the
@@ -279,7 +290,21 @@ verify record rejection, complete PCAP frames, the file size cap and preservatio
 of existing capture files/symlinks. Run them with
 `python3 -B -m unittest discover -s network/tools -p 'test_*.py'`.
 
-Installed zone configuration,
-launcher readiness and backend lifetime integration still need work.
-Dependency pinning and the complete migration gate in `../CONTRACT.md` remain
-for deployment.
+The shell suite checks rootless zone configuration, supervisor ownership,
+backend death, port publication, and bounded cleanup. When a user systemd
+manager is available, it also verifies actual unit/QMP readiness and offline
+status. The optional VM gate boots the installed host kernel and real OpenSSH,
+curl and pacman inside a disposable initramfs:
+
+```sh
+unshare --user --map-root-user --net python3 -B network/tools/vm_smoke.py \
+  --output /absolute/private/scratch --prefix /absolute/package-stage/usr
+```
+
+Use a memory-limited scope (384 MiB, no swap); the guest uses 224 MiB and one
+vCPU. The fixture requires matching installed kernel/virtio modules, KVM, C
+compiler, zstd, iproute2, OpenSSH, curl and pacman. Its DNS/HTTP servers and link
+configuration exist only in the new network namespace. It downloads an inert
+synthetic package from the controlled server, with unsigned fixture verification
+explicitly disabled in that guest only. Generated keys/captures stay in the
+chosen scratch directory. No host firewall or routes are changed.

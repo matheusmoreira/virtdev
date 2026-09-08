@@ -86,11 +86,14 @@ runtime_process_identity() {
   local raw
   local -a fields=()
   [[ "${pid}" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
-  IFS= read -r raw < "/proc/${pid}/stat" 2>/dev/null || return 1
+  if ! { IFS= read -r raw < "/proc/${pid}/stat"; } 2>/dev/null; then
+    [[ ! -e "/proc/${pid}" ]] && return 1
+    return 2
+  fi
   read -r -a fields <<< "${raw##*) }"
-  (( ${#fields[@]} >= 20 )) || return 1
-  [[ "${fields[0]}" != Z && "${fields[0]}" != X && "${fields[19]}" =~ ^[0-9]+$ ]] \
-    || return 1
+  (( ${#fields[@]} >= 20 )) || return 2
+  [[ "${fields[0]}" != Z && "${fields[0]}" != X ]] || return 1
+  [[ "${fields[19]}" =~ ^[0-9]+$ ]] || return 2
   printf '%s' "${fields[19]}"
 }
 

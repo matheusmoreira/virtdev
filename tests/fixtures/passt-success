@@ -1,5 +1,0 @@
-#!/usr/bin/env bash
-
-set -euo pipefail
-
-exit "${PASST_EXIT_STATUS:-0}"

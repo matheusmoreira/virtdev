@@ -19,9 +19,8 @@ runtime_dir="${test_tmp}/runtime"
 output="${test_tmp}/output"
 mkdir -p "${fixture_bin}" "${runtime_dir}"
 chmod 0700 "${runtime_dir}"
-cp "${repository}/tests/fixtures/passt-success" "${fixture_bin}/passt"
 cp "${repository}/tests/fixtures/qemu-exit" "${fixture_bin}/qemu-test"
-chmod 755 "${fixture_bin}/passt" "${fixture_bin}/qemu-test"
+chmod 755 "${fixture_bin}/qemu-test"
 
 run_netexec() {
   PATH="${fixture_bin}:${PATH}" \
@@ -76,9 +75,11 @@ for _ in {1..50}; do
   sleep 0.02
 done
 [[ -S "${runtime_dir}/network.sock" ]]
-run_netexec --runtime-dir "${runtime_dir}" -- qemu-test
-[[ "$(< "${runtime_dir}/launch.phase")" == qemu ]]
-[[ ! -e "${runtime_dir}/network.sock" ]]
+status=0
+run_netexec --runtime-dir "${runtime_dir}" -- qemu-test >"${output}" 2>&1 || status=$?
+(( status == 1 ))
+[[ -S "${runtime_dir}/network.sock" ]]
+kill -0 "${listener_pid}"
 kill "${listener_pid}" 2>/dev/null || true
 wait "${listener_pid}" 2>/dev/null || true
 listener_pid=''

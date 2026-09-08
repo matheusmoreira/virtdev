@@ -23,7 +23,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate arguments snapshot manifest confirm terminal project firewall recreate-result lock ssh mount stop-result frozen-input
+import error validate arguments snapshot manifest confirm terminal project network recreate-result lock ssh mount stop-result frozen-input
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${XDG_CONFIG_HOME:="${HOME}/.config"}"
@@ -79,16 +79,13 @@ lock_acquire
 #      file — never synthesize --zone none, which would ignore that file.
 zone_arg="${flags[zone]:-}"
 if [[ -n "${zone_arg}" ]]; then
-  # Charset is validated UNCONDITIONALLY (matching virtdev-start): a malformed
-  # --zone must fail up-front — even under --unfiltered — not be deferred to the
-  # start step, which for recreate is AFTER the irreversible destroy. The
-  # realized-zone (manifest) check IS skipped under --unfiltered: the lockdown is
-  # not enforced (and may not be applied at all), so the zone need not exist there.
-  firewall_zone_name_valid "${zone_arg}" \
+  # Reject malformed names early. The compatibility full-zone override skips
+  # custom-file validation because that policy is not used by the relaunch.
+  network_zone_name_valid "${zone_arg}" \
     || error 64 <<<"invalid --zone '${zone_arg}' (lowercase letters/digits/_, no dashes or dots)"
   if (( ! flags[unfiltered] )); then
-    firewall_zone_valid "${zone_arg}" \
-      || error 64 <<<"unknown or unapplied --zone '${zone_arg}'. Active zones: $(firewall_zones_active | paste -sd' ')"
+    network_zone_valid "${zone_arg}" \
+      || error 64 <<<"unknown or invalid --zone '${zone_arg}'. Available zones: $(network_zones_active | paste -sd' ')"
   fi
 fi
 
@@ -121,7 +118,7 @@ fi
 # Capture the live slice before stop clears it so restart can preserve the zone.
 prior_slice=""
 if (( unit_active )); then
-  prior_slice="$(firewall_slice_of_unit "${unit}")"
+  prior_slice="$(network_slice_of_unit "${unit}")"
 fi
 
 # An explicit zone wins. Otherwise translate the prior slice; an empty result
@@ -129,7 +126,7 @@ fi
 if [[ -n "${zone_arg}" ]]; then
   zone="${zone_arg}"
 elif (( unit_active )); then
-  zone="$(firewall_zone_to_restore "${prior_slice}")"
+  zone="$(network_zone_to_restore "${prior_slice}")"
 else
   zone=""
 fi
@@ -567,16 +564,15 @@ fi
 
 # Re-validate the resolved zone immediately before the IRREVERSIBLE destroy. An
 # explicit --zone was checked at parse time and a captured zone at capture time, but a
-# concurrent `firewall apply` could have removed a custom zone since — re-check here so
+# concurrent config edit could have removed a custom zone since — re-check here so
 # a vanished zone fails BEFORE the disks are wiped, not at the start step after destroy
 # (which would leave a fresh machine that cannot launch into its zone).
-# Skipped under --unfiltered (the lockdown is not enforced for this relaunch).
-if (( ! flags[unfiltered] )) && [[ -n "${zone}" ]] && ! firewall_zone_valid "${zone}"; then
+# The compatibility --unfiltered flag instead selects the built-in full zone.
+if (( ! flags[unfiltered] )) && [[ -n "${zone}" ]] && ! network_zone_valid "${zone}"; then
   error "${recreate_result_zone_removed}" <<MESSAGE
 zone '${zone}' is no longer active (removed since this recreate began).
 ${project} is backed up and stopped but NOT destroyed — nothing is lost.
-Re-apply the zone (or pass --zone), then rerun:
-    sudo virtdev firewall apply
+Restore the zone file (or pass --zone), then rerun:
     $(recreate_resume --no-backup)
 MESSAGE
 fi

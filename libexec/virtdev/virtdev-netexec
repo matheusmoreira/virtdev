@@ -1,34 +1,23 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2154  # imported readonly result constants
-#
-# virtdev-netexec --runtime-dir <path> [--forward <port>]
-#                 [--allow-host-loopback] -- <qemu-command...>
-#
-# Internal passt/QEMU exec shim. It publishes launch ownership before reserved
-# shim failures and again before exec, so QEMU's numeric exit is never confused
-# with a pre-exec failure.
-#
-# Exit codes:
-#   64  usage error (arguments library)
-#   83  passt binary not found (constant from lib/virtdev/passt)
-#   84  passt failed to initialise (constant from lib/virtdev/passt)
-#   86  QEMU command not found / not executable (pre-flight)
-#
+# Per-VM supervisor. A private backend pipe proves listener/connection readiness.
+# QEMU and backend are children in the same systemd unit; QEMU's exit remains
+# the unit's exit. A ready backend's death leaves QEMU offline until restart.
+# Reserved startup exits: 83 missing backend, 84 backend failure, 86 missing QEMU.
 
 set -euo pipefail
 
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../lib/virtdev/import"
 
-import error arguments passt port runtime
+import error arguments network port runtime
 
-# shellcheck disable=SC2034  # spec/companions read via nameref
-declare -A spec=([runtime-dir]=required [forward]=value [allow-host-loopback]=bool)
+# shellcheck disable=SC2034  # consumed through namerefs
+declare -A spec=([runtime-dir]=required [forward]=value [zone]=value [inspect]=value)
 # shellcheck disable=SC2034
-declare -A spec_placeholders=([runtime-dir]=path [forward]=port)
+declare -A spec_placeholders=([runtime-dir]=path [forward]=port [zone]=zone [inspect]=socket)
 # shellcheck disable=SC2034
 declare -a spec_positionals=("qemu-command+")
-# shellcheck disable=SC2034
 declare -A flags=()
 declare -a positional=()
 arguments_parse spec flags positional "$@"
@@ -36,13 +25,7 @@ set -- "${positional[@]}"
 
 runtime_dir="${flags[runtime-dir]:-}"
 forward_port="${flags[forward]:-}"
-# CROSS-REF: the firewall exit-100 guard (firewall_guard_running_hostmap) string-matches
-# this exact flag name in each machine's ExecStart to detect an open host map. Renaming
-# the flag here means updating that match too, or the guard silently fails OPEN.
-allow_host_loopback=0
-if [[ -n "${flags[allow-host-loopback]:-}" && "${flags[allow-host-loopback]}" != "0" ]]; then
-  allow_host_loopback=1
-fi
+zone="${flags[zone]:-none}"
 
 if [[ $# -lt 1 || -z "${runtime_dir}" ]]; then
   error 64 <<<"$(arguments_usage spec)"
@@ -67,14 +50,19 @@ fi
 socket="$(runtime_network_sock "${runtime_dir}")"
 phase_file="$(runtime_launch_phase_file "${runtime_dir}")"
 phase_tmp="${phase_file}.tmp"
-if [[ ( -e "${socket}" || -L "${socket}" ) \
-      && ( ! -S "${socket}" || -L "${socket}" ) ]]; then
-  error 1 <<<"Refusing non-socket network artifact: '${socket}'"
+# A caller must first prove its unit terminal and clear stale controls. Never
+# unlink an existing endpoint here: it may still belong to a live process.
+if [[ -e "${socket}" || -L "${socket}" ]]; then
+  error 1 <<<"Refusing existing network artifact: '${socket}'"
 fi
-for phase_artifact in "${phase_file}" "${phase_tmp}"; do
+for phase_artifact in "${phase_file}" "${phase_tmp}" \
+    "${runtime_dir}/${runtime_network_state_name}" \
+    "${runtime_dir}/${runtime_network_state_name}.tmp" \
+    "${runtime_dir}/network.owner" "${runtime_dir}/network.stopped" \
+    "${runtime_dir}/network.stopped.tmp"; do
   if [[ ( -e "${phase_artifact}" || -L "${phase_artifact}" ) \
         && ( ! -f "${phase_artifact}" || -L "${phase_artifact}" ) ]]; then
-    error 1 <<<"Refusing unsafe launch-phase artifact: '${phase_artifact}'"
+    error 1 <<<"Refusing unsafe runtime artifact: '${phase_artifact}'"
   fi
 done
 unset phase_artifact
@@ -87,33 +75,123 @@ if [[ -n "${forward_port}" ]] && ! port_is_valid "${forward_port}"; then
   error 64 <<<"Invalid forward port: '${forward_port}' (must be canonical 1024-65535)"
 fi
 
-# Preflight QEMU before passt can background and become orphaned.
-if ! command -v "${1}" &>/dev/null; then
-  error "${passt_qemu_missing_exit_code}" <<MESSAGE
-QEMU command not found or not executable: ${1}
-MESSAGE
-fi
+# Preflight both programs and parse the complete policy before starting children.
+command -v "${1}" &>/dev/null \
+  || error "${network_qemu_missing_exit_code}" <<<"QEMU command not found or not executable: ${1}"
+backend="${virtdev_libexec_directory}/virtdev-net"
+[[ -x "${backend}" ]] \
+  || error "${network_missing_exit_code}" <<<"Network backend missing: ${backend}. Reinstall virtdev."
+declare -a policy_argv=() backend_argv=()
+network_zone_command policy_argv "${zone}" \
+  || error 64 <<<"Unknown or invalid network zone: '${zone}'"
+backend_argv=("${backend}" "--socket=${socket}" --ready-fd=1 "${policy_argv[@]}")
+[[ -z "${forward_port}" ]] || backend_argv+=("--ssh-port=${forward_port}")
+[[ -z "${flags[inspect]:-}" ]] || backend_argv+=("--inspect=${flags[inspect]}")
 
-if ! command -v passt &>/dev/null; then
-  error "${passt_missing_exit_code}" <<MESSAGE
-passt not found in PATH.
-Install it: pacman -S passt
-MESSAGE
-fi
+runtime_remove_artifact "${runtime_dir}/network.stopped"
+runtime_remove_artifact "${runtime_dir}/network.stopped.tmp"
+printf 'v1 %s %s\n' "$$" "$(runtime_process_identity "$$")" > "${runtime_dir}/network.owner"
+backend_pid='' backend_identity='' qemu_pid='' qemu_identity=''
+terminate_child() {
+  local -r pid="${1}" identity="${2}"
+  [[ -n "${pid}" ]] || return 0
+  local observed status sent=0
+  local -r deadline=$(( BASH_MONOSECONDS + 2 )) kill_deadline=$(( BASH_MONOSECONDS + 4 ))
+  while true; do
+    status=0
+    observed="$(runtime_process_identity "${pid}" 2>/dev/null)" || status=$?
+    case "${status}" in
+      1) break ;; # Kernel proves the process gone or zombie.
+      0)
+        [[ -n "${identity}" ]] || return 1
+        [[ "${observed}" == "${identity}" ]] || break
+        ;;
+      *) return 1 ;; # Unreadable /proc does not prove termination.
+    esac
+    if (( ! sent )); then
+      kill -TERM "${pid}" 2>/dev/null || true
+      sent=1
+    fi
+    if (( BASH_MONOSECONDS >= deadline )); then
+      kill -KILL "${pid}" 2>/dev/null || true
+      (( BASH_MONOSECONDS < kill_deadline )) || return 1
+    fi
+    sleep 0.02
+  done
+  wait "${pid}" 2>/dev/null || true
+}
+# shellcheck disable=SC2329  # EXIT trap
+cleanup() {
+  trap '' HUP INT TERM
+  local complete=1
+  terminate_child "${qemu_pid}" "${qemu_identity}" || complete=0
+  terminate_child "${backend_pid}" "${backend_identity}" || complete=0
+  if [[ -n "${backend_identity}" ]]; then
+    runtime_network_publish "${runtime_dir}" offline "${backend_pid}" \
+      "${backend_identity}" "${forward_port:-0}" || true
+  fi
+  if (( complete )); then
+    cp -- "${runtime_dir}/network.owner" "${runtime_dir}/network.stopped.tmp" \
+      && mv -T -- "${runtime_dir}/network.stopped.tmp" "${runtime_dir}/network.stopped"
+  else
+    printf >&2 'Could not prove network/QEMU children terminated; preserve runtime controls.\n'
+    exit 87
+  fi
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
-passt_socket_clean "${socket}"
-
-declare -a passt_argv=()
-passt_command passt_argv "${socket}" "${forward_port}" "${allow_host_loopback}"
-if ! "${passt_argv[@]}"; then
-  error "${passt_init_failure_exit_code}" <<MESSAGE
-passt failed to initialise. The socket did not come up.
-Investigate the unit logs: journalctl --user -u virtdev-<project>
-MESSAGE
+# The exec preserves the coprocess PID; only this child owns the pipe writer.
+coproc NETWORK { exec "${backend_argv[@]}"; }
+backend_pid="${NETWORK_PID}"
+exec {ready_fd}<&"${NETWORK[0]}"
+backend_identity="$(runtime_process_identity "${backend_pid}" 2>/dev/null || true)"
+record=''
+if [[ -z "${backend_identity}" ]] || ! IFS= read -r -t 5 -u "${ready_fd}" record \
+    || [[ "${record}" != listening ]]; then
+  error "${network_init_failure_exit_code}" <<<'Network backend failed before listener readiness.'
 fi
-
-if ! runtime_launch_phase_publish \
-    "${phase_file}" "${runtime_launch_phase_qemu}"; then
-  error 1 <<<"Could not publish QEMU launch phase: '${phase_file}'"
+runtime_network_publish "${runtime_dir}" listening "${backend_pid}" \
+  "${backend_identity}" "${forward_port:-0}"
+runtime_launch_phase_publish "${phase_file}" "${runtime_launch_phase_qemu}"
+"$@" &
+qemu_pid=$!
+qemu_identity="$(runtime_process_identity "${qemu_pid}" 2>/dev/null || true)"
+record=''
+if ! IFS= read -r -t 5 -u "${ready_fd}" record || [[ "${record}" != connected ]]; then
+  qemu_state=0
+  current_identity="$(runtime_process_identity "${qemu_pid}" 2>/dev/null)" || qemu_state=$?
+  (( qemu_state != 2 )) || error 87 <<<'QEMU process state is indeterminate; preserve runtime controls.'
+  if (( qemu_state == 1 )) \
+      || { [[ -n "${qemu_identity}" && "${current_identity}" != "${qemu_identity}" ]]; }; then
+    status=0
+    wait "${qemu_pid}" || status=$?
+    qemu_pid=''
+    exit "${status}"
+  fi
+  terminate_child "${qemu_pid}" "${qemu_identity}"
+  qemu_pid=''
+  runtime_launch_phase_publish "${phase_file}" "${runtime_launch_phase_shim}"
+  error "${network_init_failure_exit_code}" <<<'Network backend did not acknowledge the QEMU connection.'
 fi
-exec "$@"
+exec {ready_fd}<&-
+runtime_network_publish "${runtime_dir}" ready "${backend_pid}" \
+  "${backend_identity}" "${forward_port:-0}"
+
+# Backend failure does not kill a ready VM. Closing its only Ethernet stream
+# leaves it offline; reconnecting to old flow state is deliberately unsupported.
+finished='' status=0
+wait -n -p finished "${backend_pid}" "${qemu_pid}" || status=$?
+if [[ "${finished}" == "${backend_pid}" ]]; then
+  runtime_network_publish "${runtime_dir}" offline "${backend_pid}" \
+    "${backend_identity}" "${forward_port:-0}"
+  printf >&2 'Network backend exited (%s); QEMU remains running offline. Restart the VM to recover.\n' "${status}"
+  backend_pid=''
+  backend_identity=''
+  status=0
+  wait "${qemu_pid}" || status=$?
+fi
+qemu_pid=''
+exit "${status}"

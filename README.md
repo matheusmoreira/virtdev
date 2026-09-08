@@ -8,10 +8,8 @@ hypervisor, not a namespace or permission system.
 
 **Isolation scope:** project virtual machines **start fully
 locked by default** — zone `none`, no network at all beyond your own SSH
-session. passt blocks the guest→host-loopback path (`--map-host-loopback none`)
-and its host-global-address mapping (`--map-guest-addr none`); a host-root
-nftables egress filter, scoped to the machines' systemd slice cgroups, then
-enforces a per-machine **zone**:
+session. A rootless `virtdev-net` process owns every VM's network traffic and
+enforces its selected zone across IPv4/IPv6 TCP, UDP and echo:
 
 | zone   | guest can reach                        | host + LAN |
 |--------|----------------------------------------|------------|
@@ -25,10 +23,10 @@ local-only zone (a LAN mirror or NAS, no internet); `full` is the explicit opt-o
 of host isolation (host and LAN move together — the host is a LAN device). You can
 also define **custom zones** that open a single host port — e.g. a host gdbserver
 the guest drives — on top of a base, without opening the whole LAN/WAN (see
-[Custom zones](#custom-zones)). The filter is **opt-in to install**: run `sudo
-virtdev firewall apply` once (see One-time setup); until you do, `virtdev start`
-refuses to launch (override with `--unfiltered`). A project's default zone comes
-from its `zone` dotfile; `--zone` overrides it per launch.
+[Custom zones](#custom-zones)). Filtering is built into the backend and needs no
+root service or firewall setup. A project's default zone comes from its host-side
+`zone` file; `--zone` overrides it per launch. Missing or invalid defaults select
+`none`. Host SSH works in every zone.
 
 ## Getting started
 
@@ -36,7 +34,7 @@ from its `zone` dotfile; `--zone` overrides it per launch.
 
 - Arch Linux host, bash >= 5.3
 - KVM-capable CPU, QEMU (`qemu-system-x86`), OVMF (`edk2-ovmf`)
-- OpenSSH (`openssh`), passt, nftables, socat, jq, rsync, archiso
+- OpenSSH (`openssh`), socat, jq, rsync, archiso; Python for packet inspection
 
 ### Install
 
@@ -46,9 +44,10 @@ From the AUR (`virtdev-git`):
 yay -S virtdev-git
 ```
 
-From source (build requirements: `base-devel` and `scdoc`):
+From source (build requirements: `base-devel`, Rust and `scdoc`):
 
 ```
+git clone https://github.com/matheusmoreira/liblinux.git
 git clone https://github.com/matheusmoreira/virtdev.git
 cd virtdev
 make
@@ -56,6 +55,10 @@ sudo make install
 ```
 
 The install defaults to `/usr`; `PREFIX` and `DESTDIR` may be overridden.
+The current development build uses the sibling liblinux checkout directly;
+Cargo.lock does not pin that path. The Arch recipe in `packaging/arch` pins the
+liblinux revision for reproducible package builds. Existing AUR packages may
+precede this migration; verify their backend version before relying on it.
 
 ### One-time setup
 
@@ -68,27 +71,17 @@ virtdev install                   # install base system to qcow2 disks
 virtdev seal                      # mark base read-only
 ```
 
-Install the host egress lockdown (root, once). Until this is applied,
-`virtdev start` refuses to launch. It requires **lingering** enabled for your
-user (`loginctl enable-linger "$USER"`) so the firewall's resident helpers run
-boot-to-shutdown:
+Enable lingering (`loginctl enable-linger "$USER"`) if VMs should survive your
+last login session. No network setup needs root. Set a project's default zone
+by writing `none`, `wan`, `lan`, `full`, or a custom zone name to
+`~/.config/virtdev/projects/<name>/zone` (absent or invalid → `none`). Installer
+and maintenance VMs use `wan`. The compatibility `--unfiltered` option selects
+`full`; it still uses the same backend.
 
-```bash
-sudo virtdev firewall apply       # generate + load the nftables filter, install + start its units
-virtdev firewall status           # 'active' once the lockdown is loaded (rootless)
-```
-
-`apply` derives the cgroup match from your own user, so run it as yourself, not as
-bare root. Plain `virtdev firewall apply` (no `sudo`) **self-elevates** — it
-re-runs itself under `sudo`, forwarding your `VIRTDEV_HOME` explicitly as
-`--virtdev-home` (sudo strips the environment) — and is the simplest form; the
-explicit `sudo virtdev firewall apply` above works too. The ruleset is
-project-agnostic and the per-zone slices are shared,
-so a project created later is covered immediately — no re-apply per project
-(adding or editing a **custom zone** does need a re-apply, since its rules live in
-the root ruleset). Set a project's default zone by writing a zone name — `none`,
-`wan`, `lan`, `full`, or a custom zone — to
-`~/.config/virtdev/projects/<name>/zone` (absent or invalid → `none`).
+For upgrades from the passt/nftables version, stop old VMs before retiring its
+firewall service. New VMs use separate `virtdevnet-<zone>.slice` units and need
+neither the old table nor its resident pins. This source change does not alter
+live host firewall state; see [migration notes](network/MIGRATION.md).
 
 ### Custom zones
 
@@ -110,32 +103,39 @@ the host wholesale, so on those bases the `port` lines are redundant and the gue
 reaches the **entire** host loopback, not just the listed ports — choose them only
 when you intend full host access.
 
-Then realize it (root — its rules live in the host ruleset) and launch into it:
+Launch into the zone directly:
 
 ```bash
-sudo virtdev firewall apply        # validates + loads; re-run after any zone edit
 virtdev start myproject --zone gdb
 ```
 
-Inside the guest the host service is reachable at the default gateway (e.g.
-`<gateway>:1234`, found with `ip route show default`). One exception: a `port 53`
-hole won't reach the host's resolver when the host's resolver address is also the
-guest's gateway — passt routes that address to its own DNS proxy instead of host
-loopback. The zone is selected per launch (or as a project's `zone` default) and is
-transient — start without `--zone gdb` and you are back to the project's zone. Zone names are lowercase
-`[a-z0-9_]`, no dashes or dots. A custom zone is a **deliberate hole in host
-isolation**: the untrusted guest gets whatever the host service permits (driving a
-gdbserver is host code execution), so only open services you trust the project
-with.
+The host service is reachable from the guest at `10.0.0.1:1234` or
+`[fd00:7664::1]:1234`. A port 53 hole also reaches the host resolver; the backend
+has no implicit DNS proxy or exception. Built-in zones keep host-loopback
+mapping disabled; a custom zone with a host-port line enables the mapping and
+then applies its base policy. Opening a host service grants whatever that
+service permits, so select ports deliberately.
 
-Removing a custom zone is the reverse: delete the file and re-`apply`. One caveat —
-if you are removing the **last** host-hole zone while a machine is still running in
-one, stop that machine first. `apply` refuses (exit 100) and names it, because the
-guest's host-loopback access is opened at machine launch and only narrowed to the
-declared port by the live ruleset; un-narrowing it under a running machine would
-widen it to every host loopback port. Stop the named machine, then re-`apply`. (If
-`apply` cannot reach your user manager to check for running machines, it fails closed
-with exit 102 instead of guessing.)
+Zone files allow one `base` and up to 64 `port` lines, within 4096 bytes. Names
+start with a lowercase letter and contain at most 32 letters, digits or `_`.
+Edits and deletion affect future launches; running backends retain their parsed
+policy until restart. No apply/reload step is needed.
+
+### Packet inspection
+
+Start a collector, then pass its socket to `start`, `maintain` or `install`:
+
+```bash
+capture_dir=$(mktemp -d)
+virtdev inspect --socket "$capture_dir/inspect.sock" --pcap "$capture_dir/traffic.pcap"
+# In another terminal, use the same path after the collector prints readiness:
+virtdev start myproject --zone wan --inspect /path/from/above/inspect.sock
+```
+
+The collector displays both directions, denied frames and capture loss. PCAP
+output is capped at 16 MiB by default (`--max-bytes` changes the cap). Slow
+collectors lose observations without blocking networking. Encrypted traffic
+remains encrypted. Keep capture files private.
 
 ### Create a project
 
@@ -227,7 +227,7 @@ runs it automatically between start and restore.
 Flags: `--no-backup`, `--snapshot <YYYY-MM-DD/HH-MM-SS>` (pin an existing
 snapshot when resuming with `--no-backup`), `--no-restore`, `--no-provision`,
 `--provision <path>`, `--zone <zone>` (override the captured or project zone for
-the rebuilt launch), `--unfiltered` (skip the egress lockdown for the rebuilt
+the rebuilt launch), `--unfiltered` (use the full zone for the rebuilt
 launch), `--yes`/`-y`, `--verbose`/`-v`.
 
 ### Base system maintenance
@@ -314,16 +314,14 @@ All commands are available as `virtdev <command>` (dispatcher) or
 | `virtdev-iso` | Build the Arch Linux installation ISO |
 | `virtdev-install [flags] [iso]` | Install base system to qcow2 disks |
 | `virtdev-seal` | Seal installation as read-only base |
-| `virtdev-maintain [flags]` | Boot sealed base for maintenance, reseal after confirmed guest poweroff (`--unfiltered` skips the egress lockdown) |
-| `sudo virtdev-firewall apply` | Generate + load the host egress lockdown (root, one-time) |
-| `virtdev-firewall status` | Print `active`/`inactive` for the lockdown (rootless) |
+| `virtdev-maintain [flags]` | Boot sealed base for maintenance, reseal after confirmed guest poweroff (`--unfiltered` selects the full zone) |
 
 ### Project lifecycle
 
 | Command | Description |
 |---------|-------------|
 | `virtdev-create <project>` | Derive a project VM from the sealed base |
-| `virtdev-start <project> [--zone <zone>] [--unfiltered] [port]` | Start VM as a systemd user service. `<zone>` is `none`/`wan`/`lan`/`full` or a custom zone; default is the project's `zone` file (else `none`); `--zone` overrides; `--unfiltered` skips the egress lockdown |
+| `virtdev-start <project> [--zone <zone>] [--unfiltered] [port]` | Start VM as a systemd user service. `<zone>` is `none`/`wan`/`lan`/`full` or a custom zone; default is the project's `zone` file (else `none`); `--zone` overrides; `--unfiltered` selects the full zone |
 | `virtdev-stop <machine>` | ACPI shutdown with SIGTERM fallback (`machine` is a project or `maintenance`) |
 | `virtdev-move <old-name> <new-name>` | Rename a project (must be stopped) |
 | `virtdev-destroy [-y] <project>` | Delete a project VM (confirmation required) |
@@ -545,6 +543,14 @@ The system disk can be updated or replaced without touching project state.
 
 ### Runtime
 
+All launch paths use the static Rust backend. Startup confirms its private
+listener and QEMU connection, then verifies QMP before publishing a project's
+SSH port. If the backend dies or host routing changes, QEMU continues offline;
+`virtdev status` and `virtdev list` show `running-offline`. Restart the VM to
+recover. Invalid policy and exhausted pools deny traffic. Protocol limits and
+resource bounds are documented in [the backend guide](network/linux/README.md).
+
+
 VMs run as transient systemd user services (`virtdev-<project>.service`):
 
 ```bash
@@ -586,7 +592,7 @@ ${XDG_RUNTIME_DIR}/virtdev/locks/   (falls back to $XDG_STATE_HOME)
     previous                         displaced target retained for open-handle safety
 
 ${VIRTDEV_HOME}/                    (~/.local/share/virtdev)
-  lock                              compatibility lock for firewall coordination
+  lock                              compatibility lock for older clients
   move.transaction                  durable interrupted-move recovery journal
   move.transaction.tmp.<pid>        move-journal publication temporary
   transactions/                     private workflow transactions
@@ -611,6 +617,7 @@ ${VIRTDEV_HOME}/                    (~/.local/share/virtdev)
     home.qcow2.detach                converted-home-disk temporary
     generation.detach.tmp           detached-marker publication temporary
     port, monitor.sock, qmp.sock, console.sock, network.sock  runtime (while running)
+    network.state, network.owner, network.stopped  backend readiness and cleanup proof
     manifest                     optional project-local manifest
   backups/<project>/<date>/<time>/
     project, manifest, generation   metadata
@@ -624,7 +631,7 @@ ${VIRTDEV_CACHE}/                   (~/.cache/virtdev)
   ssh_config                          system-level SSH config for all projects
   triggers/
     pre-ssh, post-ssh                 system-level trigger scripts
-  zones/<name>                        custom firewall zone definition (base + port holes; needs `sudo virtdev firewall apply`)
+  zones/<name>                        custom network zone definition (base + host port holes)
   maintenance/
     provision                       auto-run by virtdev-maintain (dotfiles, tools)
     inventory                       before/after diff by virtdev-maintain

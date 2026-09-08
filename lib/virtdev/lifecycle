@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034  # status constants and diagnostic globals are public
-# shellcheck disable=SC2154  # imported runtime/passt constants
+# shellcheck disable=SC2154  # imported runtime/network constants
 # Lifecycle service for a systemd-owned QEMU machine.
 #
 # Public operations return structured statuses; they never exit the caller.
@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-import deadline integer passt port qmp runtime
+import deadline integer network port qmp runtime
 
 readonly lifecycle_ready=0
 readonly lifecycle_backend_missing=10
@@ -89,9 +89,9 @@ _lifecycle_classify_terminal() {
   VIRTDEV_LIFECYCLE_LAUNCH_PHASE="${VIRTDEV_LIFECYCLE_LAUNCH_PHASE:-unknown}"
   if [[ "${VIRTDEV_LIFECYCLE_LAUNCH_PHASE}" == "${runtime_launch_phase_shim}" ]]; then
     case "${VIRTDEV_LIFECYCLE_EXIT_STATUS}" in
-      "${passt_missing_exit_code}") return "${lifecycle_backend_missing}" ;;
-      "${passt_init_failure_exit_code}") return "${lifecycle_backend_failed}" ;;
-      "${passt_qemu_missing_exit_code}") return "${lifecycle_qemu_missing}" ;;
+      "${network_missing_exit_code}") return "${lifecycle_backend_missing}" ;;
+      "${network_init_failure_exit_code}") return "${lifecycle_backend_failed}" ;;
+      "${network_qemu_missing_exit_code}") return "${lifecycle_qemu_missing}" ;;
     esac
   fi
   return "${lifecycle_qemu_crashed}"
@@ -186,8 +186,10 @@ lifecycle_wait_ready() {
         (( remaining > 0 )) || break
         probe_timeout=1
         (( remaining < probe_timeout )) && probe_timeout=${remaining}
-        qmp_query_running_once "${qmp_sock}" "${probe_timeout}" \
-          && return "${lifecycle_ready}"
+        if qmp_query_running_once "${qmp_sock}" "${probe_timeout}" \
+            && runtime_network_ready "${runtime_directory}"; then
+          return "${lifecycle_ready}"
+        fi
         ;;
       failed|inactive)
         terminal_status=0
@@ -207,6 +209,8 @@ lifecycle_publish_ready() {
   local -r runtime_directory="${1:-}" published_port="${2:-}"
   [[ -n "${runtime_directory}" ]] && port_is_valid "${published_port}" \
     || return "${lifecycle_publish_invalid}"
+  runtime_network_ready "${runtime_directory}" "${published_port}" \
+    || return "${lifecycle_publish_failed}"
   local -r port_file="$(runtime_port_file "${runtime_directory}")" \
     port_tmp="$(runtime_port_tmp_file "${runtime_directory}")"
   runtime_remove_artifact "${port_tmp}" \

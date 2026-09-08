@@ -2,4 +2,9 @@
 
 set -euo pipefail
 
-exit "${QEMU_EXIT_STATUS:-0}"
+exec python3 -c '
+import os, socket, sys
+peer = socket.socket(socket.AF_UNIX)
+peer.connect(os.environ["NETWORK_TEST_SOCKET"])
+sys.exit(int(os.environ.get("QEMU_EXIT_STATUS", "0")))
+'
