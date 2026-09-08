@@ -652,3 +652,89 @@ fn denial_retransmission_exhaustion_and_timeout_do_not_leak_connections() {
     assert_eq!(proxy.len(), 1);
     until(|_| accept(&listener).is_some());
 }
+
+#[test]
+fn loopback_ssh_ingress_transfers_and_half_closes_with_egress_denied() {
+    let mut storage = [SocketStorage::EMPTY; 1];
+    let mut buffers = [TcpBuffers::<64>::new(); 1];
+    let mut proxy = TcpProxy::new(
+        Instant::ZERO,
+        &mut storage,
+        &mut buffers,
+        Timeouts::default(),
+    )
+    .unwrap();
+    let port = proxy.listen_ssh(0).unwrap();
+    assert!(proxy.listen_ssh(0).is_err());
+    let mut host = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+    host.set_nonblocking(true).unwrap();
+    let mut guest_storage = [SocketStorage::EMPTY; 1];
+    let mut guest_buffers = [([0; 1024], [0; 1024])];
+    let mut guest = Guest::new(&mut guest_storage, &mut guest_buffers);
+    guest.socket(0).listen(22).unwrap();
+    let request: Vec<u8> = (0..4096).map(|n| (n % 251) as u8).collect();
+    let response: Vec<u8> = request.iter().map(|b| b ^ 0xa5).collect();
+    let mut sent = 0;
+    let mut replied = 0;
+    let mut host_closed = false;
+    let mut guest_closed = false;
+    let mut guest_received = Vec::new();
+    let mut host_received = Vec::new();
+    let mut host_eof = false;
+    until(|now| {
+        guest.step(&mut proxy, now, &mut |_| false);
+        if sent < request.len() {
+            match host.write(&request[sent..]) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("host write: {e}"),
+            }
+        } else if !host_closed {
+            host.shutdown(Shutdown::Write).unwrap();
+            host_closed = true;
+        }
+        let socket = guest.socket(0);
+        if socket.can_recv() {
+            let mut bytes = [0; 73];
+            let len = socket.recv_slice(&mut bytes).unwrap();
+            guest_received.extend_from_slice(&bytes[..len]);
+        }
+        if socket.state() == tcp::State::CloseWait && !socket.can_recv() {
+            assert_eq!(guest_received, request);
+            if socket.can_send() && replied < response.len() {
+                replied += socket.send_slice(&response[replied..]).unwrap();
+            }
+            if replied == response.len() && !guest_closed {
+                socket.close();
+                guest_closed = true;
+            }
+        }
+        if !host_eof {
+            let mut bytes = [0; 59];
+            match host.read(&mut bytes) {
+                Ok(0) => host_eof = true,
+                Ok(n) => host_received.extend_from_slice(&bytes[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("host read: {e}"),
+            }
+        }
+        host_eof
+    });
+    assert_eq!(host_received, response);
+    assert!(guest_closed && host_closed);
+    // The active closer can retain TIME-WAIT after application EOF.
+    proxy.poll(Instant::from_secs(400)).unwrap();
+    assert!(proxy.is_empty());
+    // The existence of a host listener grants no guest-initiated host flow.
+    let attack = syn(TcpFlowKey {
+        src_addr: GUEST_IP,
+        src_port: 22,
+        dst_addr: Ipv4Address::LOCALHOST,
+        dst_port: port,
+    });
+    proxy.clear_outbound();
+    assert!(matches!(
+        proxy.ingest(Instant::from_secs(10), &attack, |_| false),
+        Ok(IngestOutcome::Denied(_))
+    ));
+}

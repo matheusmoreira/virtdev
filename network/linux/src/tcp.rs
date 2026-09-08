@@ -5,13 +5,13 @@
 //! most one send and one receive per connected flow, preserving backpressure.
 
 use linux::definitions::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT};
-use network::stack::netstack::{IngestOutcome, NetStack};
+use network::stack::netstack::{GATEWAY_IP, GUEST_IP, IngestOutcome, NetStack};
 use network::stack::{LoadError, TcpFlowKey};
 use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration, Instant};
 
-use crate::io::{Errno, Event, FileDescriptor, Poller, TcpSocket};
+use crate::io::{Errno, Event, FileDescriptor, Poller, TcpListener, TcpSocket};
 
 /// Caller-owned storage for the two directions of one guest TCP connection.
 pub struct TcpBuffers<const SIZE: usize> {
@@ -73,6 +73,8 @@ pub struct TcpProxy<'a, const FLOWS: usize> {
     slots: [Slot; FLOWS],
     poller: Poller,
     timeouts: Timeouts,
+    ssh: Option<TcpListener>,
+    ssh_port: u16,
 }
 
 impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
@@ -114,7 +116,23 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             slots,
             poller,
             timeouts,
+            ssh: None,
+            ssh_port: 49152,
         })
+    }
+
+    /// Enable loopback host ingress to the fixed guest SSH address. One TCP
+    /// slot is reserved from egress admission while this listener is enabled.
+    pub fn listen_ssh(&mut self, port: u16) -> Result<u16, Errno> {
+        if self.ssh.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        let listener = TcpListener::bind_loopback(port)?;
+        let port = listener.port()?;
+        self.poller
+            .add(listener.descriptor(), FLOWS as u64, EPOLLIN)?;
+        self.ssh = Some(listener);
+        Ok(port)
     }
 
     /// Inspect, admit and process a decoded Ethernet frame. Policy is consulted
@@ -134,7 +152,7 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         if self.stack.outbound().is_some() {
             return Err(LoadError::Occupied);
         }
-        let result = self.stack.ingest(frame, |key| {
+        let result = self.stack.ingest(now, frame, |key| {
             if self
                 .slots
                 .iter()
@@ -143,6 +161,9 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
                 return true;
             }
             if !admit(key) {
+                return false;
+            }
+            if self.ssh.is_some() && self.slots.iter().filter(|s| s.flow.is_none()).count() <= 1 {
                 return false;
             }
             let Some((index, slot)) = self
@@ -243,8 +264,14 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             Err(Errno::EINTR) => 0,
             Err(error) => return Err(error),
         };
-        // No admission or slot reuse occurs while this batch is being consumed.
+        // Consume host-connect events before accepting into any vacant slot.
+        let ssh_ready = events[..count]
+            .iter()
+            .any(|event| event.data == FLOWS as u64);
         for event in &events[..count] {
+            if event.data == FLOWS as u64 {
+                continue;
+            }
             let slot = &mut self.slots[event.data as usize];
             if let Some(flow) = &mut slot.flow {
                 if !flow.host.is_connected() && event.events & (EPOLLOUT | EPOLLERR | EPOLLHUP) != 0
@@ -258,6 +285,9 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
                     }
                 }
             }
+        }
+        if ssh_ready {
+            self.accept_ssh(now)?;
         }
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let Some(flow) = &mut slot.flow else { continue };
@@ -274,6 +304,57 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         }
         self.stack.poll(now, &mut self.sockets);
         self.observe_guest_states();
+        Ok(())
+    }
+
+    fn accept_ssh(&mut self, now: Instant) -> Result<(), Errno> {
+        let Some(listener) = &self.ssh else {
+            return Ok(());
+        };
+        let host = match listener.accept() {
+            Ok(host) => host,
+            Err(Errno::EAGAIN | Errno::EINTR | Errno::ECONNABORTED) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        // Accept at most one connection per poll, dropping it if full. No
+        // unbounded user queue or readable-listener busy loop on exhaustion.
+        // Skip ports still occupied after the counter wraps.
+        for _ in 0..=FLOWS {
+            if !self.slots.iter().any(|slot| {
+                slot.flow.as_ref().is_some_and(|f| {
+                    f.key.dst_addr == GATEWAY_IP && f.key.dst_port == self.ssh_port
+                })
+            }) {
+                break;
+            }
+            self.ssh_port = self.ssh_port.checked_add(1).unwrap_or(49152);
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.flow.is_none()) else {
+            return Ok(());
+        };
+        let guest = self.sockets.get_mut::<tcp::Socket>(slot.guest);
+        // A fresh local port per accepted connection prevents a delayed segment
+        // from an earlier incarnation matching a reused socket slot.
+        let port = self.ssh_port;
+        self.ssh_port = self.ssh_port.checked_add(1).unwrap_or(49152);
+        self.stack
+            .connect_tcp(guest, (GUEST_IP, 22).into(), (GATEWAY_IP, port).into())
+            .map_err(|_| Errno::EIO)?;
+        slot.flow = Some(Flow {
+            key: TcpFlowKey {
+                src_addr: GUEST_IP,
+                src_port: 22,
+                dst_addr: GATEWAY_IP,
+                dst_port: port,
+            },
+            host,
+            deadline: now + self.timeouts.connect,
+            interest: 0,
+            bound: true,
+            established: false,
+            read_eof: false,
+            write_closed: false,
+        });
         Ok(())
     }
 

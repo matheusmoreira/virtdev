@@ -34,9 +34,9 @@ ingress outcomes and sent egress without duplicate events on I/O retries.
 Optional nonblocking inspection output exports full frames and capture-loss
 counts to a per-VM collector, which displays metadata and saves bounded PCAP.
 
-This is a development runtime milestone. Zone classification, host-to-guest
-forwarding, DHCP/DNS, UDP/IPv6 and launcher
-lifecycle integration remain outstanding. It does not replace the current
+This is a development runtime milestone. DHCPv4 configures the private link and loopback host SSH ingress works
+independently of egress admission. Zone classification, UDP/DNS, IPv6 and
+launcher lifecycle integration remain outstanding. It does not replace the current
 launcher or firewall. See `linux/README.md` for the development interface.
 
 ## Isolation and policy

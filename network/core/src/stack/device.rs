@@ -97,6 +97,14 @@ impl QemuDevice {
     pub(super) fn clear_outbound(&mut self) {
         self.outbound.clear();
     }
+
+    pub(super) fn occupied(&self) -> bool {
+        self.inbound.get().is_some() || self.outbound.get().is_some()
+    }
+
+    pub(super) fn load_outbound(&mut self, frame: &[u8]) -> Result<(), LoadError> {
+        self.outbound.try_store(frame)
+    }
 }
 
 impl Default for QemuDevice {

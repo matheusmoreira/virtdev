@@ -7,6 +7,7 @@
 pub mod frame;
 
 mod device;
+mod dhcp;
 
 pub mod netstack;
 

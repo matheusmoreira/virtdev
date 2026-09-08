@@ -10,13 +10,16 @@ use super::device::{LoadError, QemuDevice};
 use super::inspect::{inspect_ingress, IngressInspection, TcpFlowKey};
 
 /// Gateway address on the guest's `10.0.0.0/24` link.
-const GATEWAY_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
+pub const GATEWAY_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
+
+/// Fixed DHCP lease and host SSH target on the private VM link.
+pub const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
 
 const LINK_CIDR: Ipv4Cidr = Ipv4Cidr::new(GATEWAY_IP, 24);
 
 /// The gateway MAC we present to the guest. Locally-administered (bit `0x02` of
 /// the first octet) and unicast; otherwise arbitrary.
-const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+pub const GATEWAY_MAC: EthernetAddress = EthernetAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
 
 /// Result of inspecting and admitting one decoded inbound frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -31,6 +34,7 @@ pub enum IngestOutcome {
 pub struct NetStack {
     iface: Interface,
     device: QemuDevice,
+    dhcp: super::dhcp::Server,
 }
 
 impl NetStack {
@@ -49,16 +53,35 @@ impl NetStack {
 
         iface.set_any_ip(true);
 
-        Self { iface, device }
+        Self {
+            iface,
+            device,
+            dhcp: super::dhcp::Server::new(),
+        }
     }
 
     /// Inspect a decoded frame, request admission for a new SYN, and queue it.
     /// Invalid IPv4 destinations/sources and denied SYNs do not consume the
     /// inbound slot.
-    pub fn ingest<F>(&mut self, frame: &[u8], admit_new_flow: F) -> Result<IngestOutcome, LoadError>
+    pub fn ingest<F>(
+        &mut self,
+        now: Instant,
+        frame: &[u8],
+        admit_new_flow: F,
+    ) -> Result<IngestOutcome, LoadError>
     where
         F: FnOnce(&TcpFlowKey) -> bool,
     {
+        if self.device.occupied() {
+            return Err(LoadError::Occupied);
+        }
+        let mut reply = [0; super::frame::MAX_FRAME_LEN];
+        if let Some(len) = self.dhcp.reply(now, frame, &mut reply) {
+            if len != 0 {
+                self.device.load_outbound(&reply[..len])?;
+            }
+            return Ok(IngestOutcome::Queued);
+        }
         let inspection = inspect_ingress(frame, GATEWAY_MAC, LINK_CIDR);
         match inspection {
             IngressInspection::InvalidDestination => {
@@ -94,6 +117,16 @@ impl NetStack {
     /// Consume a queued inbound frame and produce any response.
     pub fn poll(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> PollResult {
         self.iface.poll(now, &mut self.device, sockets)
+    }
+
+    /// Connect a host-accepted flow using the same interface as guest egress.
+    pub fn connect_tcp(
+        &mut self,
+        socket: &mut smoltcp::socket::tcp::Socket<'_>,
+        remote: smoltcp::wire::IpEndpoint,
+        local: smoltcp::wire::IpEndpoint,
+    ) -> Result<(), smoltcp::socket::tcp::ConnectError> {
+        socket.connect(self.iface.context(), remote, local)
     }
 
     /// Next stack timer, to combine with host readiness and flow deadlines.
@@ -225,7 +258,7 @@ mod tests {
 
         let syn = craft_syn(guest_mac, guest_ip, server_ip, 49152, 80);
         assert_eq!(
-            stack.ingest(&syn, |flow| {
+            stack.ingest(Instant::ZERO, &syn, |flow| {
                 assert_eq!(
                     *flow,
                     TcpFlowKey {
@@ -256,7 +289,9 @@ mod tests {
         stack.clear_outbound();
         let arp_reply = craft_arp_reply(guest_mac, guest_ip);
         assert_eq!(
-            stack.ingest(&arp_reply, |_| panic!("ARP is not a new TCP flow")),
+            stack.ingest(Instant::ZERO, &arp_reply, |_| panic!(
+                "ARP is not a new TCP flow"
+            )),
             Ok(IngestOutcome::Queued)
         );
         stack.poll(Instant::from_millis(250), &mut sockets);
@@ -286,7 +321,7 @@ mod tests {
         let mut stack = NetStack::new(Instant::ZERO);
 
         assert_eq!(
-            stack.ingest(&syn, |flow| {
+            stack.ingest(Instant::ZERO, &syn, |flow| {
                 assert_eq!(*flow, key);
                 false
             }),
@@ -296,7 +331,7 @@ mod tests {
 
         let arp = craft_arp_reply(guest_mac, guest_ip);
         assert_eq!(
-            stack.ingest(&arp, |_| panic!("ARP is not a new TCP flow")),
+            stack.ingest(Instant::ZERO, &arp, |_| panic!("ARP is not a new TCP flow")),
             Ok(IngestOutcome::Queued)
         );
     }
@@ -310,10 +345,13 @@ mod tests {
         let second = craft_syn(guest_mac, guest_ip, server_ip, 49153, 80);
         let mut stack = NetStack::new(Instant::ZERO);
 
-        assert_eq!(stack.ingest(&first, |_| true), Ok(IngestOutcome::Queued));
+        assert_eq!(
+            stack.ingest(Instant::ZERO, &first, |_| true),
+            Ok(IngestOutcome::Queued)
+        );
         let mut called = false;
         assert_eq!(
-            stack.ingest(&second, |_| {
+            stack.ingest(Instant::ZERO, &second, |_| {
                 called = true;
                 true
             }),
@@ -350,7 +388,7 @@ mod tests {
                 .unwrap();
             let mut called = false;
             assert_eq!(
-                stack.ingest(&syn, |_| {
+                stack.ingest(Instant::ZERO, &syn, |_| {
                     called = true;
                     true
                 }),
@@ -371,7 +409,7 @@ mod tests {
         let mut stack = NetStack::new(Instant::ZERO);
         let mut called = false;
         assert_eq!(
-            stack.ingest(&syn, |_| {
+            stack.ingest(Instant::ZERO, &syn, |_| {
                 called = true;
                 true
             }),
@@ -395,7 +433,7 @@ mod tests {
             let mut stack = NetStack::new(Instant::ZERO);
             let mut called = false;
             assert_eq!(
-                stack.ingest(&syn, |_| {
+                stack.ingest(Instant::ZERO, &syn, |_| {
                     called = true;
                     true
                 }),

@@ -48,8 +48,8 @@ network/target/debug/virtdev-net --socket="$runtime_dir/network.sock" \
 ```
 
 This grants one exact development destination; without `--allow-tcp` it denies
-all new TCP connections. It is not a production zone configuration. Configure
-a test guest statically as `10.0.0.2/24`, gateway `10.0.0.1`, and connect QEMU
+all new TCP connections. It is not a production zone configuration. The local DHCPv4 service offers `10.0.0.2/24`, gateway `10.0.0.1`,
+MTU 1500 and a one-hour lease. Static configuration also works. Connect QEMU
 using `-netdev stream,id=net0,server=off,addr.type=unix,addr.path=...`. Preserve
 the complete virtio MTU/offload arguments from `lib/virtdev/qemu`.
 
@@ -64,6 +64,24 @@ launcher's readiness/ownership protocol.
 Binding never unlinks an existing path. After this process and its QEMU peer
 have exited, the owner of the private directory can remove it. The backend
 does not delete pathname controls whose ownership could have changed.
+
+## Guest configuration and host SSH
+
+DHCPv4 is local to the private link in every admission policy. It never opens a
+host UDP socket. The single lease tracks client MAC and optional client ID,
+renews at 30 minutes, expires after an hour, and supports release and a bounded
+10-second decline hold. Requests for another address receive a NAK; relays,
+malformed or ambiguous options and exchanges with other servers are ignored.
+Replies share the existing output frame slot and packet observation. No DNS
+server is advertised: installed guests retain their install-time resolver.
+
+`--ssh-port=2222` binds `127.0.0.1:2222` and forwards to `10.0.0.2:22`.
+`--ssh-port=0` reserves a kernel-assigned port and reports `ssh-port=N` on stderr.
+Binding preserves existing listeners. One TCP slot is reserved from guest egress
+while SSH is enabled; host ingress shares the bounded TCP pool and the same
+interface, deadlines, backpressure and half-close handling. Replies require the
+complete accepted flow identity and grant no guest-initiated host permission.
+These diagnostics still do not constitute installed launcher readiness.
 
 ## Driving the reactor
 
@@ -199,7 +217,7 @@ verify record rejection, complete PCAP frames, the file size cap and preservatio
 of existing capture files/symlinks. Run them with
 `python3 -B -m unittest discover -s network/tools -p 'test_*.py'`.
 
-Zone policy, host-to-guest SSH/port forwarding, DHCP/DNS, UDP/IPv6,
+Zone policy, UDP/DNS, IPv6,
 launcher readiness and backend lifetime integration still need work.
 Dependency pinning and the complete migration gate in `../CONTRACT.md` remain
 for deployment.

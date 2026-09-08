@@ -24,6 +24,77 @@ pub struct TcpSocket {
     connected: bool,
 }
 
+/// Host SSH ingress is always bound to IPv4 loopback. Binding port zero lets
+/// the kernel reserve a free port without a check-then-bind race.
+pub struct TcpListener(Descriptor);
+
+impl TcpListener {
+    pub fn bind_loopback(port: u16) -> Result<Self, Errno> {
+        let fd = Descriptor(sys::socket(
+            AF_INET,
+            SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+        )?);
+        let mut address = [0u8; 16];
+        address[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
+        address[2..4].copy_from_slice(&port.to_be_bytes());
+        address[4..8].copy_from_slice(&[127, 0, 0, 1]);
+        // SAFETY: initialized sockaddr_in bytes remain readable for the call.
+        unsafe {
+            sys::bind(fd.0, address.as_ptr(), address.len() as i32)?;
+        }
+        sys::listen(fd.0, 16)?;
+        Ok(Self(fd))
+    }
+
+    pub fn port(&self) -> Result<u16, Errno> {
+        let mut address = [0u8; 16];
+        let mut len = address.len() as i32;
+        // SAFETY: both outputs have writable initialized storage of their stated sizes.
+        unsafe {
+            // Linux UAPI syscall numbers; liblinux does not yet wrap getsockname.
+            #[cfg(target_arch = "x86_64")]
+            const GETSOCKNAME: usize = 51;
+            #[cfg(target_arch = "aarch64")]
+            const GETSOCKNAME: usize = 204;
+            Errno::from_system_call(linux::system_call!(
+                GETSOCKNAME,
+                self.0.0 as usize,
+                address.as_mut_ptr() as usize,
+                ptr::from_mut(&mut len) as usize
+            ))?;
+        }
+        if len != 16
+            || address[..2] != (AF_INET as u16).to_ne_bytes()
+            || address[4..8] != [127, 0, 0, 1]
+        {
+            return Err(Errno::EIO);
+        }
+        Ok(u16::from_be_bytes([address[2], address[3]]))
+    }
+
+    pub fn descriptor(&self) -> FileDescriptor {
+        self.0.0
+    }
+
+    pub fn accept(&self) -> Result<TcpSocket, Errno> {
+        // SAFETY: null address pointers discard metadata. The fresh descriptor
+        // becomes exclusively owned by the returned socket.
+        let fd = unsafe {
+            sys::accept4(
+                self.0.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                SOCK_NONBLOCK | SOCK_CLOEXEC,
+            )?
+        };
+        Ok(TcpSocket {
+            fd: Descriptor(fd),
+            connected: true,
+        })
+    }
+}
+
 impl TcpSocket {
     /// Start a connection. Pending connections need an epoll readiness event
     /// followed by `finish_connect` before data can be forwarded.

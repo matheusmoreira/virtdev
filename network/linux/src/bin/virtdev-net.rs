@@ -46,7 +46,7 @@ compile_error!("virtdev-net currently supports Linux x86_64 and aarch64");
 const FLOWS: usize = 16;
 const BUFFER_SIZE: usize = 4096;
 const USAGE: &[u8] =
-    b"usage: virtdev-net --socket=/absolute/private/path [--allow-tcp=IPv4:port] [--inspect=/absolute/monitor.sock]\n";
+    b"usage: virtdev-net --socket=/absolute/private/path [--allow-tcp=IPv4:port] [--ssh-port=port] [--inspect=/absolute/monitor.sock]\n";
 
 // SAFETY: only _start calls this function, with Linux's original process stack.
 // argc and argv are kernel-initialized; all argument strings are NUL terminated
@@ -54,7 +54,7 @@ const USAGE: &[u8] =
 #[unsafe(no_mangle)]
 unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     let argc = unsafe { *stack };
-    if !(2..=4).contains(&argc) {
+    if !(2..=5).contains(&argc) {
         message(USAGE);
         exit(2);
     }
@@ -64,6 +64,7 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     let mut path = None;
     let mut endpoint = None;
     let mut inspection = None;
+    let mut ssh = None;
     for &argument in &argv[1..] {
         let bytes = unsafe { CStr::from_ptr(argument) }.to_bytes();
         if let Some(value) = bytes.strip_prefix(b"--socket=") {
@@ -73,6 +74,14 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
             }
         } else if let Some(value) = bytes.strip_prefix(b"--inspect=") {
             if inspection.replace(value).is_some() {
+                message(USAGE);
+                exit(2);
+            }
+        } else if let Some(value) = bytes.strip_prefix(b"--ssh-port=") {
+            let parsed = core::str::from_utf8(value)
+                .ok()
+                .and_then(|text| text.parse::<u16>().ok());
+            if parsed.is_none() || ssh.replace(parsed.unwrap()).is_some() {
                 message(USAGE);
                 exit(2);
             }
@@ -95,7 +104,7 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
         message(USAGE);
         exit(2);
     };
-    match run(path, endpoint, inspection) {
+    match run(path, endpoint, inspection, ssh) {
         Ok(()) => exit(0),
         Err(()) => {
             message(b"virtdev-net: backend stopped after transport or startup failure\n");
@@ -108,6 +117,7 @@ fn run(
     path: &[u8],
     endpoint: Option<(Ipv4Address, u16)>,
     inspection: Option<&[u8]>,
+    ssh: Option<u16>,
 ) -> Result<(), ()> {
     let now = monotonic_now().map_err(|_| ())?;
     let mut monitor = Monitor::new(inspection).map_err(|_| ())?;
@@ -115,6 +125,23 @@ fn run(
     let mut buffers = [const { TcpBuffers::<BUFFER_SIZE>::new() }; FLOWS];
     let mut proxy =
         TcpProxy::new(now, &mut storage, &mut buffers, Timeouts::default()).map_err(|_| ())?;
+    if let Some(port) = ssh {
+        let port = proxy.listen_ssh(port).map_err(|_| ())?;
+        message(b"virtdev-net: ssh-port=");
+        let mut digits = [0u8; 5];
+        let mut value = port;
+        let mut offset = digits.len();
+        loop {
+            offset -= 1;
+            digits[offset] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        message(&digits[offset..]);
+        message(b"\n");
+    }
     let listener = UnixListener::bind(path).map_err(|_| ())?;
     let accept_poller = Poller::new().map_err(|_| ())?;
     accept_poller
