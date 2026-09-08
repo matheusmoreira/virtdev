@@ -111,7 +111,7 @@ fn real_stream_split_and_coalesced_frames_are_observed_once() {
     .unwrap();
     let mut reactor = Reactor::new(stream, &proxy).unwrap();
     let mut seen = Seen::default();
-    let mut deny = |_: &network::stack::TcpFlowKey| false;
+    let mut deny = |_: &network::stack::FlowKey| false;
     let frame = arp();
     let packet = wire(&frame);
     for split in 1..packet.len() {
@@ -230,7 +230,7 @@ fn blocked_output_retains_input_and_wakes_only_when_capacity_returns() {
     .unwrap();
     let mut reactor = Reactor::new(stream, &proxy).unwrap();
     let mut seen = Seen::default();
-    let mut deny = |_: &network::stack::TcpFlowKey| false;
+    let mut deny = |_: &network::stack::FlowKey| false;
     let packet = wire(&arp());
     let mut count = 0;
     for _ in 0..100 {

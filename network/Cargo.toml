@@ -4,7 +4,7 @@ members = ["core", "linux"]
 
 [workspace.dependencies]
 smoltcp = { version = "=0.13.1", default-features = false, features = [
-    "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"
+    "medium-ethernet", "proto-ipv4", "proto-ipv6", "iface-max-addr-count-3", "socket-tcp", "socket-udp"
 ] }
 
 [profile.dev]

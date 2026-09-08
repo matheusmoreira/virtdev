@@ -99,24 +99,20 @@ impl TcpSocket {
     /// Start a connection. Pending connections need an epoll readiness event
     /// followed by `finish_connect` before data can be forwarded.
     pub fn connect(address: [u8; 4], port: u16) -> Result<Self, Errno> {
+        Self::connect_ip(smoltcp::wire::Ipv4Address::from(address).into(), port)
+    }
+
+    pub fn connect_ip(address: smoltcp::wire::IpAddress, port: u16) -> Result<Self, Errno> {
+        let (addr, len, family) = inet_address(address, port);
         let fd = Descriptor(sys::socket(
-            AF_INET,
+            family,
             SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
             0,
         )?);
 
-        // liblinux does not yet define sockaddr_in. Linux UAPI linux/in.h:
-        // native-endian family, network-endian port/address, eight padding bytes.
-        #[repr(C, align(4))]
-        struct Address([u8; 16]);
-        let mut addr = Address([0; 16]);
-        addr.0[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
-        addr.0[2..4].copy_from_slice(&port.to_be_bytes());
-        addr.0[4..8].copy_from_slice(&address);
-
         // SAFETY: addr contains a fully initialized Linux IPv4 socket address
         // and remains readable for the call. fd is open and owned here.
-        let connected = match unsafe { sys::connect(fd.0, addr.0.as_ptr(), 16) } {
+        let connected = match unsafe { sys::connect(fd.0, addr.as_ptr(), len) } {
             Ok(()) => true,
             Err(Errno::EINPROGRESS | Errno::EINTR) => false,
             Err(error) => return Err(error),
@@ -202,6 +198,90 @@ impl TcpSocket {
     /// Send FIN after all guest bytes have been accepted, retaining reception.
     pub fn shutdown_write(&mut self) -> Result<(), Errno> {
         sys::shutdown(self.fd.0, SHUT_WR)
+    }
+}
+
+// Linux UAPI sockaddr_in / sockaddr_in6, with native family/scope and network
+// port/address. These layouts are identical on the supported architectures.
+fn inet_address(address: smoltcp::wire::IpAddress, port: u16) -> ([u8; 28], i32, i32) {
+    use smoltcp::wire::IpAddress;
+    let mut bytes = [0u8; 28];
+    let (family, len) = match address {
+        IpAddress::Ipv4(ip) => {
+            bytes[4..8].copy_from_slice(&ip.octets());
+            (AF_INET, 16)
+        }
+        IpAddress::Ipv6(ip) => {
+            bytes[8..24].copy_from_slice(&ip.octets());
+            (AF_INET6, 28)
+        }
+    };
+    bytes[..2].copy_from_slice(&(family as u16).to_ne_bytes());
+    bytes[2..4].copy_from_slice(&port.to_be_bytes());
+    (bytes, len, family)
+}
+
+/// One connected UDP peer. Linux filters incoming datagrams by both source
+/// address and port. MSG_TRUNC reports oversize explicitly, never as valid data.
+pub struct UdpSocket(Descriptor);
+
+impl UdpSocket {
+    pub fn connect(address: smoltcp::wire::IpAddress, port: u16) -> Result<Self, Errno> {
+        let (addr, len, family) = inet_address(address, port);
+        let fd = Descriptor(sys::socket(
+            family,
+            SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+        )?);
+        // SAFETY: initialized address of the correct family and length.
+        unsafe {
+            sys::connect(fd.0, addr.as_ptr(), len)?;
+        }
+        Ok(Self(fd))
+    }
+
+    pub fn descriptor(&self) -> FileDescriptor {
+        self.0.0
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), Errno> {
+        // SAFETY: complete readable payload; connected peer supplies destination.
+        let n = unsafe {
+            sys::sendto(
+                self.0.0,
+                bytes.as_ptr(),
+                bytes.len(),
+                MSG_DONTWAIT | MSG_NOSIGNAL,
+                ptr::null(),
+                0,
+            )?
+        };
+        if n == bytes.len() {
+            Ok(())
+        } else {
+            Err(Errno::EIO)
+        }
+    }
+
+    /// Zero is a valid empty datagram. An oversized datagram is consumed and
+    /// rejected; callers must never emit its truncated prefix.
+    pub fn receive(&mut self, bytes: &mut [u8]) -> Result<usize, Errno> {
+        // SAFETY: writable payload buffer; null pointers discard peer metadata.
+        let n = unsafe {
+            sys::recvfrom(
+                self.0.0,
+                bytes.as_mut_ptr(),
+                bytes.len(),
+                MSG_DONTWAIT | MSG_TRUNC,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )?
+        };
+        if n <= bytes.len() {
+            Ok(n)
+        } else {
+            Err(Errno::EMSGSIZE)
+        }
     }
 }
 

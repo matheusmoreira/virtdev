@@ -34,9 +34,12 @@ ingress outcomes and sent egress without duplicate events on I/O retries.
 Optional nonblocking inspection output exports full frames and capture-loss
 counts to a per-VM collector, which displays metadata and saves bounded PCAP.
 
-This is a development runtime milestone. DHCPv4 configures the private link and loopback host SSH ingress works
-independently of egress admission. Zone classification, UDP/DNS, IPv6 and
-launcher lifecycle integration remain outstanding. It does not replace the current
+This is a development runtime milestone. DHCPv4 and IPv6 router advertisements configure the private link. Loopback
+host SSH ingress works independently of egress admission. TCP and UDP forward
+over IPv4 and IPv6, including bounded UDP fragmentation/reassembly and DNS
+UDP/TCP fallback. Kernel-backed zone classification and custom host-port admission are available
+in the development executable. External ICMP/error translation and installed
+zone-file/lifecycle integration remain outstanding. It does not replace the current
 launcher or firewall. See `linux/README.md` for the development interface.
 
 ## Isolation and policy
@@ -53,10 +56,9 @@ launcher or firewall. See `linux/README.md` for the development interface.
 - A denied TCP flow is silently dropped. The backend does not synthesize a RST
   that could disclose policy or destination state.
 
-IPv4/TCP admission is keyed by source address and port plus destination address
-and port. Retransmitted SYNs are idempotent for that key. UDP and IPv6 flow
-admission are future extensions and must define equally complete identities
-before they are enabled.
+Flow admission is keyed by protocol and source/destination address family,
+address and port. Retransmitted SYNs are idempotent for that key. UDP admission waits for a complete checksum-validated datagram; incomplete
+fragment assemblies never open host sockets.
 
 ## DNS authority
 

@@ -4,16 +4,19 @@
 
 use smoltcp::iface::{Config, Interface, PollResult, SocketSet};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address};
 
 use super::device::{LoadError, QemuDevice};
-use super::inspect::{inspect_ingress, IngressInspection, TcpFlowKey};
+use super::inspect::{inspect_ingress, FlowKey, IngressInspection};
 
 /// Gateway address on the guest's `10.0.0.0/24` link.
 pub const GATEWAY_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 1);
 
 /// Fixed DHCP lease and host SSH target on the private VM link.
 pub const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
+
+pub const GATEWAY_V6: Ipv6Address = Ipv6Address::new(0xfd00, 0x7664, 0, 0, 0, 0, 0, 1);
+pub const LINK_LOCAL_V6: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
 const LINK_CIDR: Ipv4Cidr = Ipv4Cidr::new(GATEWAY_IP, 24);
 
@@ -27,7 +30,7 @@ pub enum IngestOutcome {
     Queued,
     DroppedInvalidDestination,
     DroppedInvalidSource,
-    Denied(TcpFlowKey),
+    Denied(FlowKey),
 }
 
 /// smoltcp interface and its single-frame device.
@@ -35,6 +38,7 @@ pub struct NetStack {
     iface: Interface,
     device: QemuDevice,
     dhcp: super::dhcp::Server,
+    router: super::router::Router,
 }
 
 impl NetStack {
@@ -49,6 +53,12 @@ impl NetStack {
             addrs
                 .push(IpCidr::Ipv4(LINK_CIDR))
                 .expect("one IP fits the interface address table");
+            addrs
+                .push(IpCidr::new(GATEWAY_V6.into(), 64))
+                .expect("three link addresses fit");
+            addrs
+                .push(IpCidr::new(LINK_LOCAL_V6.into(), 64))
+                .expect("three link addresses fit");
         });
 
         iface.set_any_ip(true);
@@ -57,6 +67,7 @@ impl NetStack {
             iface,
             device,
             dhcp: super::dhcp::Server::new(),
+            router: super::router::Router::new(),
         }
     }
 
@@ -70,7 +81,7 @@ impl NetStack {
         admit_new_flow: F,
     ) -> Result<IngestOutcome, LoadError>
     where
-        F: FnOnce(&TcpFlowKey) -> bool,
+        F: FnOnce(&FlowKey) -> bool,
     {
         if self.device.occupied() {
             return Err(LoadError::Occupied);
@@ -78,6 +89,12 @@ impl NetStack {
         let mut reply = [0; super::frame::MAX_FRAME_LEN];
         if let Some(len) = self.dhcp.reply(now, frame, &mut reply) {
             if len != 0 {
+                self.device.load_outbound(&reply[..len])?;
+            }
+            return Ok(IngestOutcome::Queued);
+        }
+        if self.router.solicit(now, frame) {
+            if let Some(len) = self.router.emit(now, &mut reply) {
                 self.device.load_outbound(&reply[..len])?;
             }
             return Ok(IngestOutcome::Queued);
@@ -114,9 +131,23 @@ impl NetStack {
         self.device.clear_outbound();
     }
 
+    /// Local datagram services use the same retained frame slot as TCP and NDP.
+    pub fn queue_outbound(&mut self, frame: &[u8]) -> Result<(), LoadError> {
+        self.device.load_outbound(frame)
+    }
+
     /// Consume a queued inbound frame and produce any response.
     pub fn poll(&mut self, now: Instant, sockets: &mut SocketSet<'_>) -> PollResult {
-        self.iface.poll(now, &mut self.device, sockets)
+        let result = self.iface.poll(now, &mut self.device, sockets);
+        if !self.device.occupied() {
+            let mut frame = [0; super::frame::MAX_FRAME_LEN];
+            if let Some(len) = self.router.emit(now, &mut frame) {
+                self.device
+                    .load_outbound(&frame[..len])
+                    .expect("empty bounded output");
+            }
+        }
+        result
     }
 
     /// Connect a host-accepted flow using the same interface as guest egress.
@@ -131,7 +162,11 @@ impl NetStack {
 
     /// Next stack timer, to combine with host readiness and flow deadlines.
     pub fn poll_at(&mut self, now: Instant, sockets: &SocketSet<'_>) -> Option<Instant> {
-        self.iface.poll_at(now, sockets)
+        self.iface
+            .poll_at(now, sockets)
+            .into_iter()
+            .chain(self.router.deadline())
+            .min()
     }
 }
 
@@ -261,10 +296,11 @@ mod tests {
             stack.ingest(Instant::ZERO, &syn, |flow| {
                 assert_eq!(
                     *flow,
-                    TcpFlowKey {
-                        src_addr: guest_ip,
+                    FlowKey {
+                        protocol: crate::stack::Protocol::Tcp,
+                        src_addr: guest_ip.into(),
                         src_port: 49152,
-                        dst_addr: server_ip,
+                        dst_addr: server_ip.into(),
                         dst_port: 80,
                     }
                 );
@@ -311,10 +347,11 @@ mod tests {
         let guest_mac = EthernetAddress([0x02, 0, 0, 0, 0, 2]);
         let guest_ip = Ipv4Address::new(10, 0, 0, 2);
         let server_ip = Ipv4Address::new(93, 184, 216, 34);
-        let key = TcpFlowKey {
-            src_addr: guest_ip,
+        let key = FlowKey {
+            protocol: crate::stack::Protocol::Tcp,
+            src_addr: guest_ip.into(),
             src_port: 49152,
-            dst_addr: server_ip,
+            dst_addr: server_ip.into(),
             dst_port: 443,
         };
         let syn = craft_syn(guest_mac, guest_ip, server_ip, key.src_port, key.dst_port);

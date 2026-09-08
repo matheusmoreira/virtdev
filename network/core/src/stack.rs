@@ -4,14 +4,16 @@
 //! This module contains bounded frame, device, inspection, and interface
 //! primitives. Host-socket flow management lives in the `network-linux` crate.
 
+pub mod datagram;
 pub mod frame;
 
 mod device;
 mod dhcp;
+mod router;
 
 pub mod netstack;
 
 mod inspect;
 
 pub use device::LoadError;
-pub use inspect::TcpFlowKey;
+pub use inspect::{FlowKey, Protocol};

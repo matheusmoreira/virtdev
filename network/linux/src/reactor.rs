@@ -4,7 +4,7 @@
 use linux::definitions::{EPOLLIN, EPOLLOUT};
 use network::stack::frame::{DecoderState, FrameDecoder, PendingFrameWrite, ReadEvent, WriteEvent};
 use network::stack::netstack::IngestOutcome;
-use network::stack::{LoadError, TcpFlowKey};
+use network::stack::{FlowKey, LoadError};
 use smoltcp::time::Instant;
 
 use crate::io::{Errno, Event, Poller, UnixStream};
@@ -86,7 +86,7 @@ impl Reactor {
         &mut self,
         now: Instant,
         proxy: &mut TcpProxy<'_, FLOWS>,
-        admit: &mut impl FnMut(&TcpFlowKey) -> bool,
+        admit: &mut impl FnMut(&FlowKey) -> bool,
         observer: &mut impl Observer,
     ) -> Result<State, Error> {
         for _ in 0..WORK_BUDGET {

@@ -6,7 +6,7 @@
 
 use linux::definitions::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT};
 use network::stack::netstack::{GATEWAY_IP, GUEST_IP, IngestOutcome, NetStack};
-use network::stack::{LoadError, TcpFlowKey};
+use network::stack::{FlowKey, LoadError};
 use smoltcp::iface::{SocketHandle, SocketSet, SocketStorage};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration, Instant};
@@ -51,7 +51,7 @@ impl Default for Timeouts {
 }
 
 struct Flow {
-    key: TcpFlowKey,
+    key: FlowKey,
     host: TcpSocket,
     deadline: Instant,
     interest: u32,
@@ -75,6 +75,8 @@ pub struct TcpProxy<'a, const FLOWS: usize> {
     timeouts: Timeouts,
     ssh: Option<TcpListener>,
     ssh_port: u16,
+    udp: Option<&'a mut crate::udp::UdpProxy<FLOWS>>,
+    udp_first: bool,
 }
 
 impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
@@ -118,7 +120,19 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             timeouts,
             ssh: None,
             ssh_port: 49152,
+            udp: None,
+            udp_first: false,
         })
+    }
+
+    pub fn enable_udp(&mut self, udp: &'a mut crate::udp::UdpProxy<FLOWS>) -> Result<(), Errno> {
+        if self.udp.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        self.poller
+            .add(udp.descriptor(), FLOWS as u64 + 1, EPOLLIN)?;
+        self.udp = Some(udp);
+        Ok(())
     }
 
     /// Enable loopback host ingress to the fixed guest SSH address. One TCP
@@ -147,10 +161,15 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         &mut self,
         now: Instant,
         frame: &[u8],
-        admit: impl FnOnce(&TcpFlowKey) -> bool,
+        mut admit: impl FnMut(&FlowKey) -> bool,
     ) -> Result<IngestOutcome, LoadError> {
         if self.stack.outbound().is_some() {
             return Err(LoadError::Occupied);
+        }
+        if let Some(udp) = &mut self.udp {
+            if let Some(outcome) = udp.ingest(now, frame, &mut admit) {
+                return Ok(outcome);
+            }
         }
         let result = self.stack.ingest(now, frame, |key| {
             if self
@@ -178,7 +197,10 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             if guest.listen((key.dst_addr, key.dst_port)).is_err() {
                 return false;
             }
-            let host = match TcpSocket::connect(key.dst_addr.octets(), key.dst_port) {
+            let host = match TcpSocket::connect_ip(
+                network::filter::host_destination(key.dst_addr),
+                key.dst_port,
+            ) {
                 Ok(host) => host,
                 Err(_) => {
                     guest.abort();
@@ -235,6 +257,10 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         self.poller.descriptor()
     }
 
+    pub fn watch_policy_changes(&self, descriptor: FileDescriptor) -> Result<(), Errno> {
+        self.poller.add(descriptor, FLOWS as u64 + 2, EPOLLIN)
+    }
+
     /// Combine this deadline with host and QEMU readiness in the outer reactor.
     pub fn poll_at(&mut self, now: Instant) -> Option<Instant> {
         // Stack output cannot progress until the reactor releases its frame.
@@ -249,6 +275,7 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             .iter()
             .filter_map(|s| s.flow.as_ref().map(|f| f.deadline))
             .chain(stack_deadline)
+            .chain(self.udp.as_ref().and_then(|udp| udp.deadline()))
             .min()
     }
 
@@ -256,6 +283,12 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
     /// epoll failures are returned; per-connection errors reset and reclaim only
     /// that connection. Call again on readiness, a new guest frame or poll_at.
     pub fn poll(&mut self, now: Instant) -> Result<(), Errno> {
+        self.udp_first = !self.udp_first;
+        if self.udp_first {
+            if let Some(udp) = &mut self.udp {
+                udp.poll(now, &mut self.stack)?;
+            }
+        }
         self.stack.poll(now, &mut self.sockets);
         self.observe_guest_states();
         let mut events = [const { Event { events: 0, data: 0 } }; FLOWS];
@@ -269,7 +302,7 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             .iter()
             .any(|event| event.data == FLOWS as u64);
         for event in &events[..count] {
-            if event.data == FLOWS as u64 {
+            if event.data >= FLOWS as u64 {
                 continue;
             }
             let slot = &mut self.slots[event.data as usize];
@@ -304,6 +337,9 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         }
         self.stack.poll(now, &mut self.sockets);
         self.observe_guest_states();
+        if let Some(udp) = &mut self.udp {
+            udp.poll(now, &mut self.stack)?;
+        }
         Ok(())
     }
 
@@ -322,7 +358,7 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
         for _ in 0..=FLOWS {
             if !self.slots.iter().any(|slot| {
                 slot.flow.as_ref().is_some_and(|f| {
-                    f.key.dst_addr == GATEWAY_IP && f.key.dst_port == self.ssh_port
+                    f.key.dst_addr == GATEWAY_IP.into() && f.key.dst_port == self.ssh_port
                 })
             }) {
                 break;
@@ -341,10 +377,11 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             .connect_tcp(guest, (GUEST_IP, 22).into(), (GATEWAY_IP, port).into())
             .map_err(|_| Errno::EIO)?;
         slot.flow = Some(Flow {
-            key: TcpFlowKey {
-                src_addr: GUEST_IP,
+            key: FlowKey {
+                protocol: network::stack::Protocol::Tcp,
+                src_addr: GUEST_IP.into(),
                 src_port: 22,
-                dst_addr: GATEWAY_IP,
+                dst_addr: GATEWAY_IP.into(),
                 dst_port: port,
             },
             host,

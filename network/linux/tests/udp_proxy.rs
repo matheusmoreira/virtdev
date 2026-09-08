@@ -1,0 +1,252 @@
+use network::stack::{
+    FlowKey, Protocol,
+    datagram::{self, Assembly, Identity, Output, Part},
+    netstack::{GATEWAY_MAC, IngestOutcome, NetStack},
+};
+use network_linux::udp::UdpProxy;
+use smoltcp::{time::Instant, wire::*};
+use std::{
+    io::ErrorKind,
+    net::{IpAddr, UdpSocket},
+    time::{Duration, Instant as Clock},
+};
+
+const MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
+
+fn key(v6: bool, port: u16) -> FlowKey {
+    FlowKey {
+        protocol: Protocol::Udp,
+        src_addr: if v6 {
+            Ipv6Address::new(0xfd00, 0x7664, 0, 0, 0, 0, 0, 2).into()
+        } else {
+            Ipv4Address::new(10, 0, 0, 2).into()
+        },
+        src_port: 49000,
+        dst_addr: if v6 {
+            Ipv6Address::LOCALHOST.into()
+        } else {
+            Ipv4Address::LOCALHOST.into()
+        },
+        dst_port: port,
+    }
+}
+
+fn frames(key: FlowKey, payload: &[u8]) -> Vec<Vec<u8>> {
+    let mut output = Output::new();
+    output.data[8..8 + payload.len()].copy_from_slice(payload);
+    output
+        .start(
+            FlowKey {
+                src_addr: key.dst_addr,
+                src_port: key.dst_port,
+                dst_addr: key.src_addr,
+                dst_port: key.src_port,
+                ..key
+            },
+            GATEWAY_MAC,
+            payload.len(),
+        )
+        .unwrap();
+    let mut result = Vec::new();
+    let mut frame = [0; 1514];
+    while let Some(len) = output.emit(&mut frame) {
+        frame[6..12].copy_from_slice(&MAC.0);
+        result.push(frame[..len].to_vec());
+    }
+    result
+}
+
+fn response_part(frame: &[u8]) -> Part<'_> {
+    let eth = EthernetFrame::new_checked(frame).unwrap();
+    assert_eq!(eth.dst_addr(), MAC);
+    let (src, dst, id, offset, more, data) = if eth.ethertype() == EthernetProtocol::Ipv4 {
+        let ip = Ipv4Packet::new_checked(&frame[14..]).unwrap();
+        assert!(ip.verify_checksum());
+        (
+            ip.src_addr().into(),
+            ip.dst_addr().into(),
+            u32::from(ip.ident()),
+            usize::from(ip.frag_offset()),
+            ip.more_frags(),
+            &frame[34..],
+        )
+    } else {
+        let ip = Ipv6Packet::new_checked(&frame[14..]).unwrap();
+        if ip.next_header() == IpProtocol::Ipv6Frag {
+            let offset = u16::from_be_bytes(frame[56..58].try_into().unwrap());
+            (
+                ip.src_addr().into(),
+                ip.dst_addr().into(),
+                u32::from_be_bytes(frame[58..62].try_into().unwrap()),
+                usize::from(offset & !7),
+                offset & 1 != 0,
+                &frame[62..],
+            )
+        } else {
+            (
+                ip.src_addr().into(),
+                ip.dst_addr().into(),
+                0,
+                0,
+                false,
+                &frame[54..],
+            )
+        }
+    };
+    Part {
+        identity: Identity {
+            src,
+            dst,
+            mac: MAC,
+            id,
+        },
+        offset,
+        more,
+        fragmented: more || offset != 0,
+        data,
+    }
+}
+
+fn exchange(v6: bool) {
+    let address: IpAddr = if v6 { "::1" } else { "127.0.0.1" }.parse().unwrap();
+    let host = UdpSocket::bind((address, 0)).unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let key = key(v6, host.local_addr().unwrap().port());
+    let mut proxy = UdpProxy::<2>::new().unwrap();
+    let mut stack = NetStack::new(Instant::ZERO);
+    for len in [0, 1, 1232, 1472, 1473, 8192, 65507] {
+        let request: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+        let reply: Vec<u8> = request.iter().map(|b| b ^ 0x5a).collect();
+        let mut request_frames = frames(key, &request);
+        request_frames.reverse(); // Real assembly must accept out-of-order fragments.
+        for frame in request_frames {
+            assert_eq!(
+                proxy.ingest(Instant::ZERO, &frame, |k| *k == key),
+                Some(IngestOutcome::Queued)
+            );
+        }
+        let mut data = vec![0; 65535];
+        let (received, peer) = host.recv_from(&mut data).unwrap();
+        assert_eq!(&data[..received], request);
+        // Connected socket must reject data from a different peer port.
+        let other = UdpSocket::bind((address, 0)).unwrap();
+        other.send_to(b"wrong peer", peer).unwrap();
+        host.send_to(&reply, peer).unwrap();
+        let mut assembly = Assembly::new();
+        let start = Clock::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            proxy.poll(Instant::ZERO, &mut stack).unwrap();
+            if let Some(frame) = stack.outbound() {
+                let part = response_part(frame);
+                let data = if part.fragmented {
+                    assembly.push(Instant::ZERO, &part).unwrap()
+                } else {
+                    Some(part.data)
+                };
+                if let Some(data) = data {
+                    let received_key = datagram::udp_key(part.identity, data).unwrap();
+                    assert_eq!(received_key.src_addr, key.dst_addr);
+                    assert_eq!(received_key.src_port, key.dst_port);
+                    assert_eq!(&data[8..], reply);
+                    stack.clear_outbound();
+                    break;
+                }
+                stack.clear_outbound();
+            }
+        }
+    }
+    assert_eq!(proxy.len(), 1);
+    proxy.poll(Instant::from_secs(61), &mut stack).unwrap();
+    assert!(proxy.is_empty());
+}
+
+#[test]
+fn ipv4_udp_preserves_empty_full_sized_and_fragmented_datagrams() {
+    exchange(false);
+}
+#[test]
+fn ipv6_udp_preserves_empty_full_sized_and_fragmented_datagrams() {
+    exchange(true);
+}
+
+#[test]
+fn udp_denial_complete_identity_exhaustion_and_reuse() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_nonblocking(true).unwrap();
+    let mut proxy = UdpProxy::<2>::new().unwrap();
+    let key = key(false, host.local_addr().unwrap().port());
+    let frame = frames(key, b"one").remove(0);
+    assert_eq!(
+        proxy.ingest(Instant::ZERO, &frame, |_| false),
+        Some(IngestOutcome::Denied(key))
+    );
+    assert_eq!(
+        host.recv(&mut [0; 10]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        proxy.ingest(Instant::ZERO, &frame, |_| true),
+        Some(IngestOutcome::Queued)
+    );
+    let mut data = [0; 10];
+    let (_, first) = host.recv_from(&mut data).unwrap();
+    let next = FlowKey {
+        src_port: key.src_port + 1,
+        ..key
+    };
+    assert_eq!(
+        proxy.ingest(Instant::ZERO, &frames(next, b"two")[0], |_| true),
+        Some(IngestOutcome::Queued)
+    );
+    let (_, second) = host.recv_from(&mut data).unwrap();
+    assert_ne!(first, second);
+    let other = FlowKey {
+        src_addr: Ipv4Address::new(10, 0, 0, 3).into(),
+        ..key
+    };
+    assert_eq!(
+        proxy.ingest(Instant::ZERO, &frames(other, b"full")[0], |_| true),
+        Some(IngestOutcome::Denied(other))
+    );
+    assert_eq!(
+        proxy.ingest(Instant::from_secs(61), &frames(other, b"reuse")[0], |_| {
+            true
+        }),
+        Some(IngestOutcome::Queued)
+    );
+    assert_eq!(host.recv(&mut data).unwrap(), 5);
+    assert_eq!(proxy.len(), 1);
+}
+
+#[test]
+fn fragments_overlap_expire_and_do_not_open_hosts_early() {
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_nonblocking(true).unwrap();
+    let mut proxy = UdpProxy::<1>::new().unwrap();
+    let key = key(false, host.local_addr().unwrap().port());
+    let frame = frames(key, &[42; 8192]);
+    assert_eq!(
+        proxy.ingest(Instant::ZERO, &frame[0], |_| panic!("partial admission")),
+        Some(IngestOutcome::Queued)
+    );
+    assert!(proxy.is_empty());
+    assert_eq!(
+        host.recv(&mut [0; 1]).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        proxy.ingest(Instant::ZERO, &frame[0], |_| true),
+        Some(IngestOutcome::DroppedInvalidDestination)
+    );
+    assert!(proxy.is_empty());
+    for (index, f) in frame.iter().enumerate() {
+        let now = if index == 0 {
+            Instant::ZERO
+        } else {
+            Instant::from_secs(31)
+        };
+        proxy.ingest(now, f, |_| panic!("expired assembly must not admit"));
+    }
+    assert!(proxy.is_empty());
+}

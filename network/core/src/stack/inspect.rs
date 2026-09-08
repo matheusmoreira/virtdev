@@ -6,15 +6,24 @@
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpProtocol, Ipv4Address, Ipv4Cidr,
-    Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr,
+    Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr,
 };
 
-/// Complete identity of one guest-initiated IPv4/TCP flow.
+/// Protocol is part of policy and flow identity: a TCP grant never admits UDP.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct TcpFlowKey {
-    pub src_addr: Ipv4Address,
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+/// Complete identity of one guest flow, including address family and protocol.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FlowKey {
+    pub protocol: Protocol,
+    pub src_addr: IpAddress,
     pub src_port: u16,
-    pub dst_addr: Ipv4Address,
+    pub dst_addr: IpAddress,
     pub dst_port: u16,
 }
 
@@ -23,7 +32,7 @@ pub(super) enum IngressInspection {
     Other,
     InvalidDestination,
     InvalidSource,
-    TcpSyn(TcpFlowKey),
+    TcpSyn(FlowKey),
 }
 
 fn is_unicast(addr: Ipv4Address, link_cidr: Ipv4Cidr) -> bool {
@@ -50,38 +59,78 @@ pub(super) fn inspect_ingress(
     let Ok(eth) = EthernetFrame::new_checked(frame) else {
         return IngressInspection::Other;
     };
-    if eth.ethertype() != EthernetProtocol::Ipv4 {
+    if !matches!(
+        eth.ethertype(),
+        EthernetProtocol::Ipv4 | EthernetProtocol::Ipv6
+    ) {
         return IngressInspection::Other;
     }
     if eth.dst_addr() != gateway_mac {
+        // Neighbor discovery is local and never enters transport admission.
+        if eth.ethertype() == EthernetProtocol::Ipv6 && eth.dst_addr().is_multicast() {
+            if let Ok(ip) = Ipv6Packet::new_checked(eth.payload()) {
+                if ip.next_header() == IpProtocol::Icmpv6
+                    && ip.hop_limit() == 255
+                    && guest_ipv6(ip.src_addr())
+                    && matches!(ip.payload().first(), Some(135 | 136))
+                {
+                    return IngressInspection::Other;
+                }
+            }
+        }
         return IngressInspection::InvalidDestination;
     }
+    let (src, dst, protocol, payload) = match eth.ethertype() {
+        EthernetProtocol::Ipv4 => {
+            let Ok(packet) = Ipv4Packet::new_checked(eth.payload()) else {
+                return IngressInspection::Other;
+            };
+            let Ok(ip) = Ipv4Repr::parse(&packet, &caps) else {
+                return IngressInspection::Other;
+            };
+            if !is_guest_source(ip.src_addr, link_cidr) {
+                return IngressInspection::InvalidSource;
+            }
+            if !is_unicast(ip.dst_addr, link_cidr) {
+                return IngressInspection::InvalidDestination;
+            }
+            (
+                ip.src_addr.into(),
+                ip.dst_addr.into(),
+                ip.next_header,
+                &eth.payload()[usize::from(packet.header_len())..usize::from(packet.total_len())],
+            )
+        }
+        EthernetProtocol::Ipv6 => {
+            let Ok(packet) = Ipv6Packet::new_checked(eth.payload()) else {
+                return IngressInspection::Other;
+            };
+            let Ok(ip) = Ipv6Repr::parse(&packet) else {
+                return IngressInspection::Other;
+            };
+            if !guest_ipv6(ip.src_addr) {
+                return IngressInspection::InvalidSource;
+            }
+            if ip.dst_addr.is_multicast() || ip.dst_addr.is_unspecified() {
+                return IngressInspection::InvalidDestination;
+            }
+            (
+                ip.src_addr.into(),
+                ip.dst_addr.into(),
+                ip.next_header,
+                &eth.payload()[40..40 + ip.payload_len],
+            )
+        }
+        _ => unreachable!(),
+    };
+    if protocol != IpProtocol::Tcp {
+        return IngressInspection::Other;
+    }
 
-    let Ok(ipv4) = Ipv4Packet::new_checked(eth.payload()) else {
+    let Ok(tcp) = TcpPacket::new_checked(payload) else {
         return IngressInspection::Other;
     };
-    let Ok(ip) = Ipv4Repr::parse(&ipv4, &caps) else {
-        return IngressInspection::Other;
-    };
-    if !is_guest_source(ip.src_addr, link_cidr) {
-        return IngressInspection::InvalidSource;
-    }
-    if ip.next_header != IpProtocol::Tcp {
-        return IngressInspection::Other;
-    }
-    if !is_unicast(ip.dst_addr, link_cidr) {
-        return IngressInspection::Other;
-    }
-
-    let Ok(tcp) = TcpPacket::new_checked(ipv4.payload()) else {
-        return IngressInspection::Other;
-    };
-    let Ok(seg) = TcpRepr::parse(
-        &tcp,
-        &IpAddress::Ipv4(ip.src_addr),
-        &IpAddress::Ipv4(ip.dst_addr),
-        &caps,
-    ) else {
+    let Ok(seg) = TcpRepr::parse(&tcp, &src, &dst, &caps) else {
         return IngressInspection::Other;
     };
     if seg.control != TcpControl::Syn
@@ -92,12 +141,23 @@ pub(super) fn inspect_ingress(
         return IngressInspection::Other;
     }
 
-    IngressInspection::TcpSyn(TcpFlowKey {
-        src_addr: ip.src_addr,
+    IngressInspection::TcpSyn(FlowKey {
+        protocol: crate::stack::Protocol::Tcp,
+        src_addr: src,
         src_port: seg.src_port,
-        dst_addr: ip.dst_addr,
+        dst_addr: dst,
         dst_port: seg.dst_port,
     })
+}
+
+/// Addresses that can originate traffic on this VM's private IPv6 link.
+pub fn guest_ipv6(ip: smoltcp::wire::Ipv6Address) -> bool {
+    use super::netstack::{GATEWAY_V6, LINK_LOCAL_V6};
+    !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != GATEWAY_V6
+        && ip != LINK_LOCAL_V6
+        && (ip.octets()[..8] == GATEWAY_V6.octets()[..8] || ip.is_unicast_link_local())
 }
 
 #[cfg(test)]
@@ -105,7 +165,7 @@ fn peek_tcp_syn(
     frame: &[u8],
     gateway_mac: EthernetAddress,
     link_cidr: Ipv4Cidr,
-) -> Option<TcpFlowKey> {
+) -> Option<FlowKey> {
     match inspect_ingress(frame, gateway_mac, link_cidr) {
         IngressInspection::TcpSyn(flow) => Some(flow),
         IngressInspection::Other
@@ -116,7 +176,7 @@ fn peek_tcp_syn(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_guest_source, is_unicast, peek_tcp_syn, TcpFlowKey};
+    use super::{is_guest_source, is_unicast, peek_tcp_syn, FlowKey};
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{
         EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, IpAddress, IpProtocol,
@@ -215,10 +275,11 @@ mod tests {
         let frame = craft(GUEST_IP, SERVER_IP, &syn());
         assert_eq!(
             peek_tcp_syn(&frame, GW_MAC, LINK_CIDR),
-            Some(TcpFlowKey {
-                src_addr: GUEST_IP,
+            Some(FlowKey {
+                protocol: crate::stack::Protocol::Tcp,
+                src_addr: GUEST_IP.into(),
                 src_port: 49152,
-                dst_addr: SERVER_IP,
+                dst_addr: SERVER_IP.into(),
                 dst_port: 80,
             }),
         );
@@ -247,14 +308,17 @@ mod tests {
         let changed_addr = peek_tcp_syn(&changed_addr, GW_MAC, LINK_CIDR).unwrap();
         assert_ne!(baseline, changed_port);
         assert_ne!(baseline, changed_addr);
-        assert_eq!((baseline.src_addr, baseline.src_port), (GUEST_IP, 49152));
+        assert_eq!(
+            (baseline.src_addr, baseline.src_port),
+            (GUEST_IP.into(), 49152)
+        );
         assert_eq!(
             (changed_port.src_addr, changed_port.src_port),
-            (GUEST_IP, 49153)
+            (GUEST_IP.into(), 49153)
         );
         assert_eq!(
             (changed_addr.src_addr, changed_addr.src_port),
-            (Ipv4Address::new(10, 0, 0, 3), 49152)
+            (Ipv4Address::new(10, 0, 0, 3).into(), 49152)
         );
         assert_eq!(
             (baseline.dst_addr, baseline.dst_port),

@@ -48,7 +48,8 @@ network/target/debug/virtdev-net --socket="$runtime_dir/network.sock" \
 ```
 
 This grants one exact development destination; without `--allow-tcp` it denies
-all new TCP connections. It is not a production zone configuration. The local DHCPv4 service offers `10.0.0.2/24`, gateway `10.0.0.1`,
+all new TCP connections. `--allow-udp=address:port` independently grants UDP;
+IPv6 endpoints use `[address]:port` for either protocol. It is not a production zone configuration. The local DHCPv4 service offers `10.0.0.2/24`, gateway `10.0.0.1`,
 MTU 1500 and a one-hour lease. Static configuration also works. Connect QEMU
 using `-netdev stream,id=net0,server=off,addr.type=unix,addr.path=...`. Preserve
 the complete virtio MTU/offload arguments from `lib/virtdev/qemu`.
@@ -83,6 +84,52 @@ interface, deadlines, backpressure and half-close handling. Replies require the
 complete accepted flow identity and grant no guest-initiated host permission.
 These diagnostics still do not constitute installed launcher readiness.
 
+## Zone admission
+
+`--zone=none|wan|lan|full` selects the corresponding zone; it is mutually
+exclusive with development endpoint grants. Repeated `--host-port=8080:tcp`
+or `--host-port=5353:udp` options represent a custom zone's host holes on that
+base. The pool allows at most 128 protocol/port entries (64 dual-protocol lines).
+Unknown zones, invalid ports and mixed zone/development grants fail startup.
+
+Classification preserves the current firewall's LAN prefix sets and asks Linux
+for the selected destination route's `RTN_LOCAL` classification. Publicly
+numbered host addresses therefore remain host destinations. Lookup failure
+fails closed. The existing built-in host-loopback map remains disabled; custom
+host holes enable it with their base policy. Guest gateway addresses map to
+host loopback, and IPv4-mapped IPv6 addresses receive IPv4 classification.
+
+The backend subscribes to host link/address/route changes before admission. A
+change closes the session and requires a restart, so existing admitted flows
+cannot keep access under changed host routing. The QEMU guest remains offline.
+This conservative restart behavior also applies to unrelated host link events.
+Project zone-file precedence and installed launcher integration remain pending.
+
+## IPv6 and datagrams
+
+The private IPv6 prefix is `fd00:7664::/64`, gateway `fe80::1`. Valid router
+solicitations activate prefix/MTU advertisements; subsequent advertisements
+renew the route every 200 seconds. TCP uses the same AnyIP interface, NDP and
+bounded flow pool as IPv4. Interface addresses and source validation include
+the private prefix and guest link-local addresses.
+
+The executable enables a separate fixed pool of 16 connected UDP peers. Each
+flow is keyed by protocol, address family and both complete endpoints. Kernel
+peer matching rejects replies from another source address/port. UDP expires
+after 60 idle seconds. A TCP grant does not authorize UDP. DNS uses ordinary
+zone-governed UDP/TCP transport, including truncated-UDP retry over TCP; no DNS
+proxy or unconditional DNS exception is present.
+
+One 65,535-byte assembly and one 65,535-byte reply buffer are reserved per VM.
+Out-of-order IP fragments assemble for at most 30 seconds. Overlaps abort the
+assembly; competing fragmented identities drop while the slot is occupied.
+Host replies are fragmented to the 1500-byte guest MTU, including IPv6 fragment
+headers. Empty datagrams stay empty, and oversized kernel receives are rejected
+as whole datagrams. Host UDP sends make one nonblocking atomic attempt; a
+congested socket loses the complete datagram and increments the drop counter.
+An unread QEMU stream suppresses UDP receive interests while expiry continues.
+IPv4 options and IPv6 extension chains preceding UDP are currently rejected.
+
 ## Driving the reactor
 
 `Reactor::drive` performs at most 64 work rounds before yielding to reread the
@@ -113,7 +160,7 @@ network/target/debug/virtdev-net --socket="$runtime_dir/network.sock" \
 
 The collector shows direction, ingress disposition, length, TCP/UDP endpoints
 and cumulative capture drops. It also handles IPv6 headers in captured frames;
-this does not enable IPv6 forwarding yet. Full Ethernet frames are available
+TCP and UDP forwarding support both IP versions. Full Ethernet frames are available
 in PCAP for Wireshark or tcpdump, including encrypted payload bytes. The simple
 summary leaves IPv6 extension headers opaque. It does not interpret encrypted
 traffic, reassemble application streams or apply DNS/domain policy.
@@ -217,7 +264,7 @@ verify record rejection, complete PCAP frames, the file size cap and preservatio
 of existing capture files/symlinks. Run them with
 `python3 -B -m unittest discover -s network/tools -p 'test_*.py'`.
 
-Zone policy, UDP/DNS, IPv6,
+Zone policy, external ICMP/error translation,
 launcher readiness and backend lifetime integration still need work.
 Dependency pinning and the complete migration gate in `../CONTRACT.md` remain
 for deployment.

@@ -6,13 +6,16 @@
 
 use core::{arch::global_asm, ffi::CStr, panic::PanicInfo};
 use linux::definitions::EPOLLIN;
+use network::filter::{HostPort, Policy, Zone};
+use network::stack::Protocol;
 use network_linux::io::{Errno, Event, Poller, UnixListener, monotonic_now};
 use network_linux::monitor::Monitor;
 use network_linux::reactor::{Reactor, State};
+use network_linux::route::RouteLookup;
 use network_linux::tcp::{TcpBuffers, TcpProxy, Timeouts};
 use smoltcp::iface::SocketStorage;
 use smoltcp::time::Duration;
-use smoltcp::wire::Ipv4Address;
+use smoltcp::wire::IpAddress;
 
 mod memory;
 
@@ -46,7 +49,7 @@ compile_error!("virtdev-net currently supports Linux x86_64 and aarch64");
 const FLOWS: usize = 16;
 const BUFFER_SIZE: usize = 4096;
 const USAGE: &[u8] =
-    b"usage: virtdev-net --socket=/absolute/private/path [--allow-tcp=IPv4:port] [--ssh-port=port] [--inspect=/absolute/monitor.sock]\n";
+    b"usage: virtdev-net --socket=/absolute/private/path [--allow-tcp=address:port] [--allow-udp=address:port] [--ssh-port=port] [--inspect=/absolute/monitor.sock] [--zone=none|wan|lan|full] [--host-port=port:tcp|udp]\n";
 
 // SAFETY: only _start calls this function, with Linux's original process stack.
 // argc and argv are kernel-initialized; all argument strings are NUL terminated
@@ -54,7 +57,7 @@ const USAGE: &[u8] =
 #[unsafe(no_mangle)]
 unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     let argc = unsafe { *stack };
-    if !(2..=5).contains(&argc) {
+    if !(2..=135).contains(&argc) {
         message(USAGE);
         exit(2);
     }
@@ -63,12 +66,39 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     };
     let mut path = None;
     let mut endpoint = None;
+    let mut udp_endpoint = None;
     let mut inspection = None;
     let mut ssh = None;
+    let mut policy = Policy::new(Zone::None);
+    let mut zone = None;
     for &argument in &argv[1..] {
         let bytes = unsafe { CStr::from_ptr(argument) }.to_bytes();
         if let Some(value) = bytes.strip_prefix(b"--socket=") {
             if path.replace(value).is_some() {
+                message(USAGE);
+                exit(2);
+            }
+        } else if let Some(value) = bytes.strip_prefix(b"--zone=") {
+            let parsed = core::str::from_utf8(value)
+                .ok()
+                .and_then(|s| s.parse::<Zone>().ok());
+            if parsed.is_none() || zone.replace(parsed.unwrap()).is_some() {
+                message(USAGE);
+                exit(2);
+            }
+        } else if let Some(value) = bytes.strip_prefix(b"--host-port=") {
+            let parsed = core::str::from_utf8(value).ok().and_then(|s| {
+                let (port, protocol) = s.split_once(':')?;
+                Some(HostPort {
+                    port: port.parse().ok()?,
+                    protocol: match protocol {
+                        "tcp" => Protocol::Tcp,
+                        "udp" => Protocol::Udp,
+                        _ => return None,
+                    },
+                })
+            });
+            if parsed.is_none() || policy.add_port(parsed.unwrap()).is_err() {
                 message(USAGE);
                 exit(2);
             }
@@ -85,11 +115,23 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
                 message(USAGE);
                 exit(2);
             }
-        } else if let Some(value) = bytes.strip_prefix(b"--allow-tcp=") {
+        } else if let Some(value) = bytes
+            .strip_prefix(b"--allow-tcp=")
+            .or_else(|| bytes.strip_prefix(b"--allow-udp="))
+        {
+            let endpoint = if bytes.starts_with(b"--allow-udp=") {
+                &mut udp_endpoint
+            } else {
+                &mut endpoint
+            };
             let parsed = core::str::from_utf8(value).ok().and_then(|text| {
-                let (address, port) = text.split_once(':')?;
+                let (address, port) = text.rsplit_once(':')?;
+                let address = address
+                    .strip_prefix('[')
+                    .and_then(|a| a.strip_suffix(']'))
+                    .unwrap_or(address);
                 let port = port.parse::<u16>().ok().filter(|p| *p != 0)?;
-                Some((address.parse::<Ipv4Address>().ok()?, port))
+                Some((address.parse::<IpAddress>().ok()?, port))
             });
             if parsed.is_none() || endpoint.replace(parsed.unwrap()).is_some() {
                 message(USAGE);
@@ -104,7 +146,17 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
         message(USAGE);
         exit(2);
     };
-    match run(path, endpoint, inspection, ssh) {
+    if (zone.is_some() && (endpoint.is_some() || udp_endpoint.is_some()))
+        || (zone.is_none() && policy.hostmap())
+    {
+        message(USAGE);
+        exit(2);
+    }
+    let policy = zone.map(|zone| {
+        policy.base = zone;
+        policy
+    });
+    match run(path, endpoint, inspection, ssh, udp_endpoint, policy) {
         Ok(()) => exit(0),
         Err(()) => {
             message(b"virtdev-net: backend stopped after transport or startup failure\n");
@@ -115,16 +167,30 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
 
 fn run(
     path: &[u8],
-    endpoint: Option<(Ipv4Address, u16)>,
+    endpoint: Option<(IpAddress, u16)>,
     inspection: Option<&[u8]>,
     ssh: Option<u16>,
+    udp_endpoint: Option<(IpAddress, u16)>,
+    policy: Option<Policy>,
 ) -> Result<(), ()> {
     let now = monotonic_now().map_err(|_| ())?;
     let mut monitor = Monitor::new(inspection).map_err(|_| ())?;
     let mut storage = [SocketStorage::EMPTY; FLOWS];
     let mut buffers = [const { TcpBuffers::<BUFFER_SIZE>::new() }; FLOWS];
+    let mut udp = network_linux::udp::UdpProxy::new().map_err(|_| ())?;
     let mut proxy =
         TcpProxy::new(now, &mut storage, &mut buffers, Timeouts::default()).map_err(|_| ())?;
+    proxy.enable_udp(&mut udp).map_err(|_| ())?;
+    let mut routes = policy
+        .as_ref()
+        .map(|_| RouteLookup::new())
+        .transpose()
+        .map_err(|_| ())?;
+    if let Some(routes) = &routes {
+        proxy
+            .watch_policy_changes(routes.descriptor())
+            .map_err(|_| ())?;
+    }
     if let Some(port) = ssh {
         let port = proxy.listen_ssh(port).map_err(|_| ())?;
         message(b"virtdev-net: ssh-port=");
@@ -170,10 +236,26 @@ fn run(
     drop(listener);
     let mut reactor = Reactor::new(stream, &proxy).map_err(|_| ())?;
     message(b"virtdev-net: connected\n");
-    let mut admit =
-        |key: &network::stack::TcpFlowKey| endpoint == Some((key.dst_addr, key.dst_port));
     loop {
+        if routes.as_ref().is_some_and(|routes| routes.changed()) {
+            message(b"virtdev-net: host routing changed; restart required\n");
+            return Err(());
+        }
         let now = monotonic_now().map_err(|_| ())?;
+        let mut admit = |key: &network::stack::FlowKey| {
+            if let (Some(policy), Some(routes)) = (&policy, &mut routes) {
+                let destination = network::filter::host_destination(key.dst_addr);
+                return routes
+                    .is_host(destination)
+                    .is_ok_and(|host| policy.allows(key, host));
+            }
+            let granted = match key.protocol {
+                Protocol::Tcp => endpoint,
+                Protocol::Udp => udp_endpoint,
+                Protocol::Icmp => None,
+            };
+            granted == Some((key.dst_addr, key.dst_port))
+        };
         match reactor
             .drive(now, &mut proxy, &mut admit, &mut monitor)
             .map_err(|_| ())?
