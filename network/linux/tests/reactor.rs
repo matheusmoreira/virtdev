@@ -1,6 +1,7 @@
 use network::stack::frame::{Decoded, MAX_FRAME_LEN, decode};
 use network::stack::netstack::IngestOutcome;
 use network_linux::io::{Errno, UnixListener, UnixStream, monotonic_now};
+use network_linux::monitor::{MAX_RECORD_LEN, Monitor};
 use network_linux::reactor::{Error, Observation, Observer, Reactor, State};
 use network_linux::tcp::{TcpBuffers, TcpProxy, Timeouts};
 use smoltcp::iface::SocketStorage;
@@ -316,4 +317,59 @@ fn listener_preserves_existing_paths_and_clock_never_reverses() {
     let first = monotonic_now().unwrap();
     std::thread::sleep(Duration::from_millis(2));
     assert!(monotonic_now().unwrap() >= first);
+}
+
+#[test]
+fn inspection_reports_frames_outcomes_and_capture_loss_without_blocking() {
+    let directory = Directory::new();
+    let path = directory.0.join("inspection.sock");
+    let sink = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let mut monitor = Monitor::new(Some(path.as_os_str().as_encoded_bytes())).unwrap();
+    let frame = arp();
+    let now = Instant::from_micros(1234567);
+    monitor.frame(
+        now,
+        Observation::Ingress(IngestOutcome::DroppedInvalidSource),
+        &frame,
+    );
+    let mut record = [0; MAX_RECORD_LEN];
+    let n = sink.recv(&mut record).unwrap();
+    assert_eq!(n, 32 + frame.len());
+    assert_eq!(&record[..4], b"VDN1");
+    assert_eq!(u64::from_le_bytes(record[4..12].try_into().unwrap()), 1);
+    assert_eq!(
+        u64::from_le_bytes(record[12..20].try_into().unwrap()),
+        1234567
+    );
+    assert_eq!(&record[28..30], &[0, 3]);
+    assert_eq!(&record[32..n], frame);
+    let clock = std::time::Instant::now();
+    for _ in 0..1000 {
+        monitor.frame(now, Observation::Egress, &frame);
+    }
+    assert!(clock.elapsed() < Duration::from_secs(1));
+    let drops = monitor.counters().capture_drops;
+    assert!(
+        drops > 0,
+        "a full kernel datagram queue loses capture records"
+    );
+    while sink.recv(&mut record).is_ok() {}
+    monitor.frame(now, Observation::Egress, &frame);
+    let n = sink.recv(&mut record).unwrap();
+    assert_eq!(u64::from_le_bytes(record[4..12].try_into().unwrap()), 1002);
+    assert_eq!(
+        u64::from_le_bytes(record[20..28].try_into().unwrap()),
+        drops
+    );
+    assert_eq!(&record[28..30], &[1, 0]);
+    assert_eq!(&record[32..n], frame);
+    drop(sink);
+    monitor.frame(now, Observation::Egress, &frame);
+    let counters = monitor.counters();
+    assert_eq!(counters.capture_drops, drops + 1);
+    assert_eq!(counters.ingress_frames, 1);
+    assert_eq!(counters.invalid_frames, 1);
+    assert_eq!(counters.ingress_bytes, frame.len() as u64);
+    assert_eq!(counters.egress_frames, 1002);
 }

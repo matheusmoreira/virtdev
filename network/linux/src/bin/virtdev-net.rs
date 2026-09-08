@@ -7,6 +7,7 @@
 use core::{arch::global_asm, ffi::CStr, panic::PanicInfo};
 use linux::definitions::EPOLLIN;
 use network_linux::io::{Errno, Event, Poller, UnixListener, monotonic_now};
+use network_linux::monitor::Monitor;
 use network_linux::reactor::{Reactor, State};
 use network_linux::tcp::{TcpBuffers, TcpProxy, Timeouts};
 use smoltcp::iface::SocketStorage;
@@ -45,7 +46,7 @@ compile_error!("virtdev-net currently supports Linux x86_64 and aarch64");
 const FLOWS: usize = 16;
 const BUFFER_SIZE: usize = 4096;
 const USAGE: &[u8] =
-    b"usage: virtdev-net --socket=/absolute/private/path [--allow-tcp=IPv4:port]\n";
+    b"usage: virtdev-net --socket=/absolute/private/path [--allow-tcp=IPv4:port] [--inspect=/absolute/monitor.sock]\n";
 
 // SAFETY: only _start calls this function, with Linux's original process stack.
 // argc and argv are kernel-initialized; all argument strings are NUL terminated
@@ -53,7 +54,7 @@ const USAGE: &[u8] =
 #[unsafe(no_mangle)]
 unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     let argc = unsafe { *stack };
-    if !(2..=3).contains(&argc) {
+    if !(2..=4).contains(&argc) {
         message(USAGE);
         exit(2);
     }
@@ -62,10 +63,16 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     };
     let mut path = None;
     let mut endpoint = None;
+    let mut inspection = None;
     for &argument in &argv[1..] {
         let bytes = unsafe { CStr::from_ptr(argument) }.to_bytes();
         if let Some(value) = bytes.strip_prefix(b"--socket=") {
             if path.replace(value).is_some() {
+                message(USAGE);
+                exit(2);
+            }
+        } else if let Some(value) = bytes.strip_prefix(b"--inspect=") {
+            if inspection.replace(value).is_some() {
                 message(USAGE);
                 exit(2);
             }
@@ -88,7 +95,7 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
         message(USAGE);
         exit(2);
     };
-    match run(path, endpoint) {
+    match run(path, endpoint, inspection) {
         Ok(()) => exit(0),
         Err(()) => {
             message(b"virtdev-net: backend stopped after transport or startup failure\n");
@@ -97,8 +104,13 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     }
 }
 
-fn run(path: &[u8], endpoint: Option<(Ipv4Address, u16)>) -> Result<(), ()> {
+fn run(
+    path: &[u8],
+    endpoint: Option<(Ipv4Address, u16)>,
+    inspection: Option<&[u8]>,
+) -> Result<(), ()> {
     let now = monotonic_now().map_err(|_| ())?;
+    let mut monitor = Monitor::new(inspection).map_err(|_| ())?;
     let mut storage = [SocketStorage::EMPTY; FLOWS];
     let mut buffers = [const { TcpBuffers::<BUFFER_SIZE>::new() }; FLOWS];
     let mut proxy =
@@ -136,7 +148,7 @@ fn run(path: &[u8], endpoint: Option<(Ipv4Address, u16)>) -> Result<(), ()> {
     loop {
         let now = monotonic_now().map_err(|_| ())?;
         match reactor
-            .drive(now, &mut proxy, &mut admit, &mut ())
+            .drive(now, &mut proxy, &mut admit, &mut monitor)
             .map_err(|_| ())?
         {
             State::Closed => return Ok(()),

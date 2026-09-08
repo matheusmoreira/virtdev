@@ -80,6 +80,59 @@ ingest returns successfully (including denial); egress after all framed bytes
 reach the Unix socket. `Queued` does not mean host delivery. Observers must use
 bounded, nonblocking work and report any capture loss; `()` disables observation.
 
+## Packet inspection
+
+Start a collector before the backend, using a new socket inside the same private
+per-VM directory:
+
+```sh
+python3 -B network/tools/inspect_packets.py --socket="$runtime_dir/inspection.sock" \
+    --pcap="$runtime_dir/capture.pcap" &
+# Wait for the collector's "inspection listening" diagnostic before launching:
+network/target/debug/virtdev-net --socket="$runtime_dir/network.sock" \
+    --allow-tcp=127.0.0.1:8080 --inspect="$runtime_dir/inspection.sock"
+```
+
+The collector shows direction, ingress disposition, length, TCP/UDP endpoints
+and cumulative capture drops. It also handles IPv6 headers in captured frames;
+this does not enable IPv6 forwarding yet. Full Ethernet frames are available
+in PCAP for Wireshark or tcpdump, including encrypted payload bytes. The simple
+summary leaves IPv6 extension headers opaque. It does not interpret encrypted
+traffic, reassemble application streams or apply DNS/domain policy.
+
+`--pcap` exclusively creates a private file, capped by `--max-bytes` (default
+16 MiB). At the cap the collector continues displaying records without growing
+the file. `--max-packets=N` stops after N records. Classic PCAP stores frames;
+direction, disposition and capture-loss counts are shown on stdout. PCAP time
+is converted from backend monotonic time using the collector's startup wall
+clock offset, so both processes must share the host time namespace. PCAP layout
+follows the [capture file format specification](https://www.ietf.org/archive/id/draft-gharris-opsawg-pcap-02.html).
+
+The backend sends one nonblocking Unix datagram per observation with no retry
+queue. A full or disconnected receiver increments capture loss without changing
+forwarding or admission. An explicitly configured receiver must exist when the
+backend starts. Recovery uses a new backend/collector session; the backend never
+reconnects to a replacement pathname. Both processes leave socket cleanup to
+the private directory's owner. `Monitor::counters()` also exposes per-direction
+frame/byte counts, denied ingress, invalid source/destination and capture drops.
+These count observations, not host delivery or every possible parser rejection.
+
+The development inspection record is little endian and versioned by its magic:
+
+| Offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | 4 bytes | `VDN1` |
+| 4 | u64 | Sequence, starting at 1, including lost records |
+| 12 | u64 | Monotonic microseconds |
+| 20 | u64 | Capture drops preceding this record |
+| 28 | u8 | 0 from guest, 1 to guest |
+| 29 | u8 | 0 queued/sent, 1 denied, 2 invalid destination, 3 invalid source |
+| 30 | u16 | Ethernet frame length, at most 1514 |
+| 32 | bytes | Complete Ethernet frame |
+
+All counters saturate. Ingress denial can include policy, resource exhaustion
+or synchronous host connection failure. `Queued` only means stack ingestion.
+
 ## Driving the proxy
 
 `TcpProxy<FLOWS>` borrows an empty array of `SocketStorage` and an array of
@@ -140,7 +193,13 @@ path collision preservation and idle waits. Executable tests forward 8 KiB in
 both directions through split Unix stream I/O and half-closes, and verify
 default denial and shutdown on malformed input.
 
-Zone policy, host-to-guest SSH/port forwarding, DHCP/DNS, UDP/IPv6, monitoring
-output, launcher readiness and backend lifetime integration still need work.
+Inspection tests fill/disconnect a real datagram receiver and prove TCP
+forwarding completes while the collector is stalled. The Python collector tests
+verify record rejection, complete PCAP frames, the file size cap and preservation
+of existing capture files/symlinks. Run them with
+`python3 -B -m unittest discover -s network/tools -p 'test_*.py'`.
+
+Zone policy, host-to-guest SSH/port forwarding, DHCP/DNS, UDP/IPv6,
+launcher readiness and backend lifetime integration still need work.
 Dependency pinning and the complete migration gate in `../CONTRACT.md` remain
 for deployment.

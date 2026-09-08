@@ -15,6 +15,18 @@ pub struct Backend {
 
 impl Backend {
     pub fn start(options: &[String]) -> Self {
+        Self::start_inner(options, false).0
+    }
+
+    pub fn monitored(options: &[String]) -> (Self, std::os::unix::net::UnixDatagram) {
+        let (backend, sink) = Self::start_inner(options, true);
+        (backend, sink.unwrap())
+    }
+
+    fn start_inner(
+        options: &[String],
+        monitor: bool,
+    ) -> (Self, Option<std::os::unix::net::UnixDatagram>) {
         let directory = std::env::temp_dir().join(format!(
             "virtdev-net-test-{}-{}",
             std::process::id(),
@@ -24,7 +36,15 @@ impl Backend {
             .mode(0o700)
             .create(&directory)
             .unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_virtdev-net"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_virtdev-net"));
+        let sink = monitor.then(|| {
+            let path = directory.join("inspection.sock");
+            let sink = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+            sink.set_nonblocking(true).unwrap();
+            command.arg(format!("--inspect={}", path.display()));
+            sink
+        });
+        let child = command
             .arg(format!(
                 "--socket={}",
                 directory.join("network.sock").display()
@@ -35,7 +55,7 @@ impl Backend {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        Self { child, directory }
+        (Self { child, directory }, sink)
     }
 
     pub fn connect(&mut self) -> UnixStream {

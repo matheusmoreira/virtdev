@@ -31,9 +31,11 @@ through a bounded Unix stream reactor. A freestanding development executable,
 granted TCP endpoints. Tests exercise the executable, guest TCP stack, real
 Unix streams and host TCP together. Complete-frame observation hooks cover
 ingress outcomes and sent egress without duplicate events on I/O retries.
+Optional nonblocking inspection output exports full frames and capture-loss
+counts to a per-VM collector, which displays metadata and saves bounded PCAP.
 
 This is a development runtime milestone. Zone classification, host-to-guest
-forwarding, DHCP/DNS, UDP/IPv6, monitoring output and launcher
+forwarding, DHCP/DNS, UDP/IPv6 and launcher
 lifecycle integration remain outstanding. It does not replace the current
 launcher or firewall. See `linux/README.md` for the development interface.
 

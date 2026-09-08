@@ -103,5 +103,6 @@ check: $(compiled_helpers)
 	cargo fmt --manifest-path network/Cargo.toml -p network -p network-linux -- --check
 	cargo build --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline
 	cargo test --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline
+	python3 -B -m unittest discover -s network/tools -p 'test_*.py'
 
 .PHONY: all install clean check

@@ -226,7 +226,10 @@ fn syn(key: TcpFlowKey) -> Vec<u8> {
 fn freestanding_executable_forwards_tcp_over_split_unix_stream() {
     let listener = listener();
     let port = listener.local_addr().unwrap().port();
-    let mut backend = runtime::Backend::start(&[format!("--allow-tcp=127.0.0.1:{port}")]);
+    // Never read the monitor while forwarding: it fills up, yet the full TCP
+    // exchange must complete with the same data and close semantics.
+    let (mut backend, monitor) =
+        runtime::Backend::monitored(&[format!("--allow-tcp=127.0.0.1:{port}")]);
     let mut link = runtime::Link::new(backend.connect());
     let mut storage = [SocketStorage::EMPTY; 1];
     let mut buffers = [([0; 1024], [0; 1024])];
@@ -287,6 +290,9 @@ fn freestanding_executable_forwards_tcp_over_split_unix_stream() {
         guest_closed && host_closed && !socket.may_recv()
     });
     assert_eq!(guest_received, response);
+    let mut record = [0; network_linux::monitor::MAX_RECORD_LEN];
+    assert!(monitor.recv(&mut record).unwrap() >= 32);
+    assert_eq!(&record[..4], b"VDN1");
     drop(link);
     assert!(backend.wait().success());
 }

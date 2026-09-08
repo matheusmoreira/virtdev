@@ -139,25 +139,30 @@ impl TcpSocket {
 /// pathname cleanup belongs to the owner of that directory after process exit.
 pub struct UnixListener(Descriptor);
 
+fn unix_address(path: &[u8]) -> Result<(sockaddr_un, i32), Errno> {
+    if path.first() != Some(&b'/') || path.len() >= UNIX_PATH_MAX || path.contains(&0) {
+        return Err(Errno::EINVAL);
+    }
+    let mut address = sockaddr_un {
+        sun_family: AF_UNIX as u16,
+        sun_path: [0; UNIX_PATH_MAX],
+    };
+    address.sun_path[..path.len()].copy_from_slice(path);
+    let length = core::mem::offset_of!(sockaddr_un, sun_path) + path.len() + 1;
+    Ok((address, length as i32))
+}
+
 impl UnixListener {
     pub fn bind(path: &[u8]) -> Result<Self, Errno> {
-        if path.first() != Some(&b'/') || path.len() >= UNIX_PATH_MAX || path.contains(&0) {
-            return Err(Errno::EINVAL);
-        }
+        let (address, length) = unix_address(path)?;
         let fd = Descriptor(sys::socket(
             AF_UNIX,
             SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
             0,
         )?);
-        let mut address = sockaddr_un {
-            sun_family: AF_UNIX as u16,
-            sun_path: [0; UNIX_PATH_MAX],
-        };
-        address.sun_path[..path.len()].copy_from_slice(path);
-        let length = core::mem::offset_of!(sockaddr_un, sun_path) + path.len() + 1;
         // SAFETY: address is initialized, including the terminating NUL, and
         // remains readable for length bytes for the complete call.
-        unsafe { sys::bind(fd.0, ptr::from_ref(&address).cast(), length as i32)? };
+        unsafe { sys::bind(fd.0, ptr::from_ref(&address).cast(), length)? };
         sys::listen(fd.0, 1)?;
         Ok(Self(fd))
     }
@@ -199,6 +204,46 @@ impl UnixStream {
 
     pub fn receive(&mut self, bytes: &mut [u8]) -> Result<usize, Errno> {
         self.0.receive(bytes)
+    }
+}
+
+/// Connected, nonblocking Unix datagram output. A datagram is sent whole or
+/// fails without a partial record. Used for optional per-VM packet observation.
+pub struct UnixDatagram(Descriptor);
+
+impl UnixDatagram {
+    pub fn connect(path: &[u8]) -> Result<Self, Errno> {
+        let (address, length) = unix_address(path)?;
+        let fd = Descriptor(sys::socket(
+            AF_UNIX,
+            SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+        )?);
+        // SAFETY: address is initialized and readable for length bytes.
+        unsafe { sys::connect(fd.0, ptr::from_ref(&address).cast(), length)? };
+        Ok(Self(fd))
+    }
+
+    /// One attempt; EAGAIN/EINTR and other errors leave retry/drop policy with
+    /// the caller. No peer is read and no inbound control channel is exposed.
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), Errno> {
+        // SAFETY: bytes is readable for its complete length; this connected
+        // datagram socket needs no destination pointer. Descriptor stays owned.
+        let n = unsafe {
+            sys::sendto(
+                self.0.0,
+                bytes.as_ptr(),
+                bytes.len(),
+                MSG_DONTWAIT | MSG_NOSIGNAL,
+                ptr::null(),
+                0,
+            )?
+        };
+        if n == bytes.len() {
+            Ok(())
+        } else {
+            Err(Errno::EIO)
+        }
     }
 }
 
