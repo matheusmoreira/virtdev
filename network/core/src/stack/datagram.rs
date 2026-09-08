@@ -21,6 +21,7 @@ pub struct Part<'a> {
     pub offset: usize,
     pub more: bool,
     pub fragmented: bool,
+    pub dont_fragment: bool,
     pub data: &'a [u8],
 }
 
@@ -28,11 +29,12 @@ pub struct Part<'a> {
 /// Malformed UDP is consumed as an error and cannot fall through to TCP.
 pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
     let eth = EthernetFrame::new_checked(frame).map_err(|_| ())?;
-    let (src, dst, id, offset, more, fragmented, data): (
+    let (src, dst, id, offset, more, fragmented, dont_fragment, data): (
         IpAddress,
         IpAddress,
         u32,
         usize,
+        bool,
         bool,
         bool,
         &[u8],
@@ -43,6 +45,9 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
                 return Ok(None);
             }
             if ip.version() != 4 || !ip.verify_checksum() || ip.header_len() != 20 {
+                return Err(());
+            }
+            if ip.dont_frag() && (ip.more_frags() || ip.frag_offset() != 0) {
                 return Err(());
             }
             let data = &eth.payload()[20..usize::from(ip.total_len())];
@@ -72,6 +77,7 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
                 usize::from(ip.frag_offset()),
                 ip.more_frags(),
                 ip.more_frags() || ip.frag_offset() != 0,
+                ip.dont_frag(),
                 data,
             )
         }
@@ -100,6 +106,7 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
                     usize::from(offset & !7),
                     offset & 1 != 0,
                     offset & !7 != 0 || offset & 1 != 0,
+                    false,
                     &data[8..],
                 )
             } else {
@@ -110,6 +117,7 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
                     0,
                     false,
                     false,
+                    true,
                     data,
                 )
             }
@@ -140,6 +148,7 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
         offset,
         more,
         fragmented,
+        dont_fragment,
         data,
     }))
 }

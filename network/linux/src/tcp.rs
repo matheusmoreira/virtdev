@@ -430,7 +430,17 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             let guest = self.sockets.get_mut::<tcp::Socket>(slot.guest);
             // A reset during the guest handshake puts smoltcp back in Listen.
             // That listener must not accept a different source into the old flow.
-            if guest.state() == tcp::State::Closed || (flow.bound && guest.is_listening()) {
+            let wrong_peer = guest.remote_endpoint().is_some_and(|remote| {
+                remote.addr != flow.key.src_addr
+                    || remote.port != flow.key.src_port
+                    || guest.local_endpoint().is_none_or(|local| {
+                        local.addr != flow.key.dst_addr || local.port != flow.key.dst_port
+                    })
+            });
+            if wrong_peer
+                || guest.state() == tcp::State::Closed
+                || (flow.bound && guest.is_listening())
+            {
                 guest.abort();
                 slot.flow = None;
             } else if guest.remote_endpoint().is_some() {

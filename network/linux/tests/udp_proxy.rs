@@ -103,6 +103,7 @@ fn response_part(frame: &[u8]) -> Part<'_> {
         offset,
         more,
         fragmented: more || offset != 0,
+        dont_fragment: false,
         data,
     }
 }
@@ -310,6 +311,33 @@ fn admitted_udp_refusal_returns_a_checked_icmp_error_in_both_families() {
                 );
                 break;
             }
+        }
+    }
+}
+
+#[test]
+fn guest_fragmentation_permission_survives_parsing() {
+    let mut small = frames(key(false, 9000), &[7; 16]).remove(0);
+    assert!(!datagram::parse(&small).unwrap().unwrap().dont_fragment);
+    let mut ip = Ipv4Packet::new_unchecked(&mut small[14..]);
+    ip.set_dont_frag(true);
+    ip.fill_checksum();
+    assert!(datagram::parse(&small).unwrap().unwrap().dont_fragment);
+    let mut ip = Ipv4Packet::new_unchecked(&mut small[14..]);
+    ip.set_more_frags(true);
+    ip.fill_checksum();
+    assert!(datagram::parse(&small).is_err());
+    assert!(
+        datagram::parse(&frames(key(true, 9000), &[7; 16])[0])
+            .unwrap()
+            .unwrap()
+            .dont_fragment
+    );
+    for v6 in [false, true] {
+        for frame in frames(key(v6, 9000), &[7; 2000]) {
+            let part = datagram::parse(&frame).unwrap().unwrap();
+            assert!(part.fragmented);
+            assert!(!part.dont_fragment);
         }
     }
 }

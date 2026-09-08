@@ -262,6 +262,23 @@ impl UdpSocket {
         self.0.0
     }
 
+    /// Honor the guest's fragmentation decision at the host transport boundary.
+    /// A reassembled datagram may be fragmented again on a smaller host path;
+    /// an unfragmentable one must instead deliver the path-MTU error to the guest.
+    pub fn dont_fragment(
+        &self,
+        address: smoltcp::wire::IpAddress,
+        enabled: bool,
+    ) -> Result<(), Errno> {
+        let (level, option) = match address {
+            smoltcp::wire::IpAddress::Ipv4(_) => (0, 10), // IP_MTU_DISCOVER
+            smoltcp::wire::IpAddress::Ipv6(_) => (41, 23), // IPV6_MTU_DISCOVER
+        };
+        let mode: i32 = if enabled { 2 } else { 0 }; // PMTUDISC_DO / DONT
+        // SAFETY: initialized readable i32 for the family-specific UAPI option.
+        unsafe { sys::setsockopt(self.0.0, level, option, ptr::from_ref(&mode).cast(), 4) }
+    }
+
     pub fn mtu(&self, address: smoltcp::wire::IpAddress) -> Result<u32, Errno> {
         let (level, option) = match address {
             smoltcp::wire::IpAddress::Ipv4(_) => (0, 14), // IPPROTO_IP, IP_MTU

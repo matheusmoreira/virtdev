@@ -134,7 +134,14 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
         // One atomic send attempt. Congestion loses a complete datagram, as on
         // any bounded UDP network; never retain or send only its prefix.
         flow.quote.copy_from_slice(&data[..8]);
-        if let Err(error) = flow.socket.send(&data[8..]) {
+        let sent = flow
+            .socket
+            .dont_fragment(
+                network::filter::host_destination(key.dst_addr),
+                part.dont_fragment,
+            )
+            .and_then(|()| flow.socket.send(&data[8..]));
+        if let Err(error) = sent {
             if let Some(failure) = failure(error, &flow.socket, flow.key.dst_addr) {
                 self.error = Some(UdpError {
                     key,

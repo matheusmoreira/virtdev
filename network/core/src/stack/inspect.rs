@@ -65,6 +65,9 @@ pub(super) fn inspect_ingress(
     ) {
         return IngressInspection::Other;
     }
+    if !eth.src_addr().is_unicast() {
+        return IngressInspection::InvalidSource;
+    }
     if eth.dst_addr() != gateway_mac {
         // Neighbor discovery is local and never enters transport admission.
         if eth.ethertype() == EthernetProtocol::Ipv6 && eth.dst_addr().is_multicast() {
@@ -108,6 +111,15 @@ pub(super) fn inspect_ingress(
             let Ok(ip) = Ipv6Repr::parse(&packet) else {
                 return IngressInspection::Other;
             };
+            // Only packet forms whose transport identity we inspect can enter
+            // the stack. smoltcp can decode hop-by-hop TCP, but passing it here
+            // would skip SYN admission for a new flow.
+            if !matches!(
+                ip.next_header,
+                IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmpv6
+            ) {
+                return IngressInspection::InvalidDestination;
+            }
             if !guest_ipv6(ip.src_addr) {
                 return IngressInspection::InvalidSource;
             }
@@ -365,6 +377,38 @@ mod tests {
         .emit(&mut EthernetFrame::new_unchecked(&mut arp[..]));
         assert_eq!(peek_tcp_syn(&arp, GW_MAC, LINK_CIDR), None);
         assert_eq!(peek_tcp_syn(&[0x00, 0x11, 0x22], GW_MAC, LINK_CIDR), None);
+    }
+
+    #[test]
+    fn invalid_link_source_and_hidden_ipv6_transport_never_skip_admission() {
+        use super::{inspect_ingress, IngressInspection};
+        use smoltcp::wire::{Ipv6Address, Ipv6Packet, Ipv6Repr};
+        let mut frame = craft(GUEST_IP, SERVER_IP, &syn());
+        frame[6] |= 1;
+        assert_eq!(
+            inspect_ingress(&frame, GW_MAC, LINK_CIDR),
+            IngressInspection::InvalidSource
+        );
+        let mut frame = vec![0; 62];
+        EthernetRepr {
+            src_addr: GUEST_MAC,
+            dst_addr: GW_MAC,
+            ethertype: EthernetProtocol::Ipv6,
+        }
+        .emit(&mut EthernetFrame::new_unchecked(&mut frame[..]));
+        Ipv6Repr {
+            src_addr: "fd00:7664::2".parse::<Ipv6Address>().unwrap(),
+            dst_addr: "2001:db8::1".parse::<Ipv6Address>().unwrap(),
+            next_header: IpProtocol::HopByHop,
+            payload_len: 8,
+            hop_limit: 64,
+        }
+        .emit(&mut Ipv6Packet::new_unchecked(&mut frame[14..]));
+        frame[54] = 6;
+        assert_eq!(
+            inspect_ingress(&frame, GW_MAC, LINK_CIDR),
+            IngressInspection::InvalidDestination
+        );
     }
 
     #[test]
