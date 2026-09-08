@@ -134,6 +134,94 @@ impl TcpSocket {
     }
 }
 
+/// Owned Unix stream listener for one QEMU link. The caller must put pathname
+/// sockets in a private directory. Binding never unlinks an existing entry;
+/// pathname cleanup belongs to the owner of that directory after process exit.
+pub struct UnixListener(Descriptor);
+
+impl UnixListener {
+    pub fn bind(path: &[u8]) -> Result<Self, Errno> {
+        if path.first() != Some(&b'/') || path.len() >= UNIX_PATH_MAX || path.contains(&0) {
+            return Err(Errno::EINVAL);
+        }
+        let fd = Descriptor(sys::socket(
+            AF_UNIX,
+            SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
+            0,
+        )?);
+        let mut address = sockaddr_un {
+            sun_family: AF_UNIX as u16,
+            sun_path: [0; UNIX_PATH_MAX],
+        };
+        address.sun_path[..path.len()].copy_from_slice(path);
+        let length = core::mem::offset_of!(sockaddr_un, sun_path) + path.len() + 1;
+        // SAFETY: address is initialized, including the terminating NUL, and
+        // remains readable for length bytes for the complete call.
+        unsafe { sys::bind(fd.0, ptr::from_ref(&address).cast(), length as i32)? };
+        sys::listen(fd.0, 1)?;
+        Ok(Self(fd))
+    }
+
+    pub fn descriptor(&self) -> FileDescriptor {
+        self.0.0
+    }
+
+    pub fn accept(&self) -> Result<UnixStream, Errno> {
+        // SAFETY: null address pointers discard peer metadata. The returned
+        // descriptor is fresh and becomes exclusively owned by UnixStream.
+        let fd = unsafe {
+            sys::accept4(
+                self.0.0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                SOCK_NONBLOCK | SOCK_CLOEXEC,
+            )?
+        };
+        Ok(UnixStream(TcpSocket {
+            fd: Descriptor(fd),
+            connected: true,
+        }))
+    }
+}
+
+/// Owned nonblocking Unix stream. The stream I/O and half-close operations
+/// have the same semantics as TCP; it never attempts a network connection.
+pub struct UnixStream(TcpSocket);
+
+impl UnixStream {
+    pub fn descriptor(&self) -> FileDescriptor {
+        self.0.descriptor()
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<usize, Errno> {
+        self.0.send(bytes)
+    }
+
+    pub fn receive(&mut self, bytes: &mut [u8]) -> Result<usize, Errno> {
+        self.0.receive(bytes)
+    }
+}
+
+/// Read monotonic time without libc. Reject an invalid/overflowing kernel
+/// result instead of turning it into an unbounded wait or reversed deadline.
+pub fn monotonic_now() -> Result<smoltcp::time::Instant, Errno> {
+    let mut time = __kernel_timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: time is aligned, initialized writable storage for the full result.
+    unsafe { sys::clock_gettime(CLOCK_MONOTONIC, &mut time)? };
+    if time.tv_sec < 0 || !(0..1_000_000_000).contains(&time.tv_nsec) {
+        return Err(Errno::EIO);
+    }
+    let micros = time
+        .tv_sec
+        .checked_mul(1_000_000)
+        .and_then(|n| n.checked_add(time.tv_nsec / 1000))
+        .ok_or(Errno::EOVERFLOW)?;
+    Ok(smoltcp::time::Instant::from_micros(micros))
+}
+
 /// Level-triggered epoll interest set, with caller-owned event storage.
 pub struct Poller(Descriptor);
 

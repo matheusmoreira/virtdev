@@ -5,16 +5,35 @@ before it can replace passt and the temporary host firewall. The current
 launcher remains authoritative until the replacement passes the migration gate
 below.
 
+## Finished replacement scope
+
+The finished backend completely replaces passt and the nftables firewall with
+per-VM rootless userspace networking. All VM network communications pass through
+its admission and protocol handling; no alternate guest network path bypasses
+the backend. TCP, UDP, IPv4, IPv6 and DNS over both UDP and TCP are required for
+completion, together with address configuration, relevant ICMP/ICMPv6 errors,
+MTU handling and host SSH ingress. A partial protocol milestone does not satisfy
+the replacement gate.
+
+Packet inspection and monitoring are also required. Observation covers both
+directions and denied ingress, preserves datagram/frame boundaries, and reports
+capture loss. Monitoring work and storage are bounded per VM; a slow monitor
+cannot stall forwarding or widen policy. Encrypted application payloads remain
+encrypted; frame and flow metadata remain observable.
+
 ## Development status
 
 `network-linux` now connects admitted IPv4/TCP flows to real host sockets using
 the sibling, in-development liblinux checkout. It provides a fixed flow pool,
 bidirectional forwarding, half-close propagation, deadlines and epoll readiness
-for a future packet reactor. Loopback integration tests exercise the guest TCP
-stack and real host TCP together.
+through a bounded Unix stream reactor. A freestanding development executable,
+`virtdev-net`, listens for one QEMU connection and forwards only explicitly
+granted TCP endpoints. Tests exercise the executable, guest TCP stack, real
+Unix streams and host TCP together. Complete-frame observation hooks cover
+ingress outcomes and sent egress without duplicate events on I/O retries.
 
-This is a library milestone. Zone classification, host-to-guest forwarding,
-the QEMU stream reactor, freestanding executable, DHCP/DNS, UDP/IPv6 and launcher
+This is a development runtime milestone. Zone classification, host-to-guest
+forwarding, DHCP/DNS, UDP/IPv6, monitoring output and launcher
 lifecycle integration remain outstanding. It does not replace the current
 launcher or firewall. See `linux/README.md` for the development interface.
 
@@ -60,7 +79,8 @@ is implied yet.
 
 ## Migration gate
 
-The Rust backend becomes the default only after the canonical gate covers zone
+The Rust backend becomes the default only after the canonical gate covers the
+finished replacement scope above, zone
 semantics, full flow identity, bounded parser and resource failure, stream
 short-I/O, exact QEMU feature arguments, readiness, backend death, cleanup, and
 packaged execution. The temporary firewall stays untouched until that behavior

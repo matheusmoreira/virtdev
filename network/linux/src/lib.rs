@@ -6,4 +6,5 @@
 //! The packet parser remains in the platform-independent `network` crate.
 
 pub mod io;
+pub mod reactor;
 pub mod tcp;

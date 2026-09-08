@@ -3,8 +3,19 @@ name = "network-linux"
 version = "0.0.0"
 edition = "2024"
 publish = false
+autobins = false
 
 [dependencies]
 linux = { package = "liblinux", path = "../../../liblinux" }
 network = { path = "../core" }
 smoltcp.workspace = true
+
+[features]
+runtime = []
+
+[[bin]]
+name = "virtdev-net"
+path = "src/bin/virtdev-net.rs"
+required-features = ["runtime"]
+test = false
+bench = false

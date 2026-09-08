@@ -216,10 +216,18 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
 
     /// Combine this deadline with host and QEMU readiness in the outer reactor.
     pub fn poll_at(&mut self, now: Instant) -> Option<Instant> {
+        // Stack output cannot progress until the reactor releases its frame.
+        // An already-due transmit timer must not spin on a blocked QEMU socket.
+        // Flow expiry continues to run even when QEMU has stopped reading.
+        let stack_deadline = if self.stack.outbound().is_none() {
+            self.stack.poll_at(now, &self.sockets)
+        } else {
+            None
+        };
         self.slots
             .iter()
             .filter_map(|s| s.flow.as_ref().map(|f| f.deadline))
-            .chain(self.stack.poll_at(now, &self.sockets))
+            .chain(stack_deadline)
             .min()
     }
 

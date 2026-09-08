@@ -1,9 +1,10 @@
-# Linux TCP forwarding development
+# Linux network backend development
 
 `network-linux` is the `no_std`, allocation-free host transport for the
 replacement backend. It uses `network` for the guest packet stack and
-`liblinux` for socket and epoll system calls. It is currently a library, with
-no installed executable or launcher integration.
+`liblinux` for socket and epoll system calls. It has a freestanding development
+executable and a bounded QEMU Unix stream reactor. It has no installed launcher
+integration yet.
 
 The Cargo path dependency expects `liblinux` beside the virtdev checkout:
 
@@ -20,13 +21,64 @@ Registry dependencies still come from `network/vendor`, offline. See
 From the virtdev root, run:
 
 ```sh
-CARGO_BUILD_JOBS=1 cargo build --manifest-path network/Cargo.toml --workspace --locked --offline
-CARGO_BUILD_JOBS=1 cargo test --manifest-path network/Cargo.toml --workspace --all-targets --locked --offline -- --test-threads=1
+CARGO_BUILD_JOBS=1 cargo build --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline
+CARGO_BUILD_JOBS=1 cargo test --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline -- --test-threads=1
 cargo fmt --manifest-path network/Cargo.toml -p network -p network-linux -- --check
 ```
 
 The package list in the formatting check keeps it within this repository;
 `cargo fmt --all` also traverses the external liblinux checkout.
+With `runtime`, omit `--all-targets`: it overrides the freestanding binary's
+`test = false` and tries to link the standard test harness into its entry point.
+Integration tests launch the real executable as a child process instead.
+
+## Development executable
+
+`network/target/debug/virtdev-net` is a static Linux executable with no libc,
+allocator or standard library. Its entry point supports x86_64 and aarch64;
+execution has been verified on x86_64. The `runtime` feature opts into building
+it. Both ordinary and release builds abort on panic.
+
+Create a private directory for each run and supply an absolute socket path:
+
+```sh
+runtime_dir=$(mktemp -d)
+network/target/debug/virtdev-net --socket="$runtime_dir/network.sock" \
+    --allow-tcp=127.0.0.1:8080
+```
+
+This grants one exact development destination; without `--allow-tcp` it denies
+all new TCP connections. It is not a production zone configuration. Configure
+a test guest statically as `10.0.0.2/24`, gateway `10.0.0.1`, and connect QEMU
+using `-netdev stream,id=net0,server=off,addr.type=unix,addr.path=...`. Preserve
+the complete virtio MTU/offload arguments from `lib/virtdev/qemu`.
+
+The process reserves 16 flows with 4096 bytes in each TCP direction (128 KiB),
+plus socket/frame state and separate kernel socket buffers. It waits at most
+30 seconds for its first QEMU connection, closes the listener once connected,
+and exits on EOF, malformed framing or fatal reactor errors. Normal Linux
+SIGTERM terminates the process and closes its descriptors. It never reconnects
+or shares a previous VM's flow state. Startup diagnostics are not the installed
+launcher's readiness/ownership protocol.
+
+Binding never unlinks an existing path. After this process and its QEMU peer
+have exited, the owner of the private directory can remove it. The backend
+does not delete pathname controls whose ownership could have changed.
+
+## Driving the reactor
+
+`Reactor::drive` performs at most 64 work rounds before yielding to reread the
+clock. It retains a decoded frame while the proxy reports `Occupied`, and
+retains the proxy's outbound frame and write offset across short writes.
+After `Idle`, wait on the reactor with the proxy's next deadline. Stack transmit
+timers and QEMU read interest are suppressed while output is blocked; host flow
+expiry still runs. EOF closes the whole per-VM session instead of reconnecting.
+
+An `Observer` receives complete Ethernet frames with their monotonic timestamp
+and either the ingress result or an egress marker. Ingress is observed after
+ingest returns successfully (including denial); egress after all framed bytes
+reach the Unix socket. `Queued` does not mean host delivery. Observers must use
+bounded, nonblocking work and report any capture loss; `()` disables observation.
 
 ## Driving the proxy
 
@@ -82,7 +134,13 @@ connections to one destination, FIN in both orders, handshake reset cleanup,
 denied SYNs, repeated SYNs, pool exhaustion, deadline cleanup and slot reuse.
 The syscall tests also cover refused connections and descriptor cleanup.
 
-The next integration is the QEMU Unix stream reactor and freestanding entry
-point. Zone policy, host-to-guest SSH/port forwarding, DHCP/DNS, UDP/IPv6,
-launcher readiness and backend lifetime still need implementation. Dependency
-pinning and the migration checks in `../CONTRACT.md` remain for deployment.
+The stream tests cover every split of an ARP frame, coalesced frames, real
+kernel backpressure with three-byte reads, malformed lengths, truncated EOF,
+path collision preservation and idle waits. Executable tests forward 8 KiB in
+both directions through split Unix stream I/O and half-closes, and verify
+default denial and shutdown on malformed input.
+
+Zone policy, host-to-guest SSH/port forwarding, DHCP/DNS, UDP/IPv6, monitoring
+output, launcher readiness and backend lifetime integration still need work.
+Dependency pinning and the complete migration gate in `../CONTRACT.md` remain
+for deployment.

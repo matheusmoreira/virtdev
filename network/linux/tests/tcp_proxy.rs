@@ -16,6 +16,10 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::time::{Duration, Instant as Clock};
 
+#[cfg(feature = "runtime")]
+#[path = "support/runtime.rs"]
+mod runtime;
+
 const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
 const GUEST_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 2]);
 const GW_MAC: EthernetAddress = EthernetAddress([2, 0, 0, 0, 0, 1]);
@@ -215,6 +219,100 @@ fn syn(key: TcpFlowKey) -> Vec<u8> {
         &ChecksumCapabilities::default(),
     );
     frame
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn freestanding_executable_forwards_tcp_over_split_unix_stream() {
+    let listener = listener();
+    let port = listener.local_addr().unwrap().port();
+    let mut backend = runtime::Backend::start(&[format!("--allow-tcp=127.0.0.1:{port}")]);
+    let mut link = runtime::Link::new(backend.connect());
+    let mut storage = [SocketStorage::EMPTY; 1];
+    let mut buffers = [([0; 1024], [0; 1024])];
+    let mut guest = Guest::new(&mut storage, &mut buffers);
+    guest.connect(0, port, 49152);
+    let request: Vec<u8> = (0..8192).map(|n| (n % 251) as u8).collect();
+    let response: Vec<u8> = request.iter().map(|b| b ^ 0xa5).collect();
+    let mut peer = None;
+    let mut sent = 0;
+    let mut host_received = Vec::new();
+    let mut guest_received = Vec::new();
+    let mut replied = 0;
+    let mut guest_closed = false;
+    let mut host_closed = false;
+    let mut host_eof = false;
+    until(|now| {
+        guest.iface.poll(now, &mut guest.device, &mut guest.sockets);
+        link.step(&mut guest.device.outgoing, &mut guest.device.incoming);
+        if peer.is_none() {
+            peer = accept(&listener);
+        }
+        let socket = guest.socket(0);
+        if socket.can_send() && sent < request.len() {
+            sent += socket.send_slice(&request[sent..]).unwrap();
+        }
+        if sent == request.len() && !guest_closed {
+            socket.close();
+            guest_closed = true;
+        }
+        if socket.can_recv() {
+            let mut bytes = [0; 1024];
+            let n = socket.recv_slice(&mut bytes).unwrap();
+            guest_received.extend_from_slice(&bytes[..n]);
+        }
+        if let Some(peer) = &mut peer {
+            if !host_eof {
+                let mut bytes = [0; 1024];
+                match peer.read(&mut bytes) {
+                    Ok(0) => {
+                        host_eof = true;
+                        assert_eq!(host_received, request);
+                    }
+                    Ok(n) => host_received.extend_from_slice(&bytes[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("host read: {e}"),
+                }
+            } else if replied < response.len() {
+                match peer.write(&response[replied..]) {
+                    Ok(n) => replied += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("host write: {e}"),
+                }
+            } else if !host_closed {
+                peer.shutdown(Shutdown::Write).unwrap();
+                host_closed = true;
+            }
+        }
+        guest_closed && host_closed && !socket.may_recv()
+    });
+    assert_eq!(guest_received, response);
+    drop(link);
+    assert!(backend.wait().success());
+}
+
+#[cfg(feature = "runtime")]
+#[test]
+fn executable_denies_without_a_grant_and_stops_on_truncated_eof() {
+    let listener = listener();
+    let mut backend = runtime::Backend::start(&[]);
+    let mut stream = backend.connect();
+    let packet = syn(TcpFlowKey {
+        src_addr: GUEST_IP,
+        src_port: 49152,
+        dst_addr: Ipv4Address::LOCALHOST,
+        dst_port: listener.local_addr().unwrap().port(),
+    });
+    let mut wire = (packet.len() as u32).to_be_bytes().to_vec();
+    wire.extend_from_slice(&packet);
+    stream.write_all(&wire).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(accept(&listener).is_none());
+    assert!(backend.child.try_wait().unwrap().is_none());
+    stream.write_all(&[0, 0]).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    assert_eq!(backend.wait().code(), Some(1));
+    assert!(accept(&listener).is_none());
 }
 
 #[test]
