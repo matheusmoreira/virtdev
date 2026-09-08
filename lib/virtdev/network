@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034  # public constants
+# Rootless zone configuration and backend command construction.
+set -euo pipefail
+import error
+
+readonly network_missing_exit_code=83
+readonly network_init_failure_exit_code=84
+readonly network_qemu_missing_exit_code=86
+readonly network_zone_name_max=32
+declare -gA network_zone_known=([none]=1 [wan]=1 [lan]=1 [full]=1)
+
+network_zone_name_valid() {
+  local -r name="${1:-}"
+  # LC_ALL=C so [a-z] is byte-wise ASCII, not locale-collated: under e.g.
+  # en_US.UTF-8 a bare [a-z] also matches accented letters (café), which would
+  # then produce an invalid slice/chain name and brick apply at nft -c.
+  local LC_ALL=C
+  [[ "${name}" =~ ^[a-z][a-z0-9_]*$ && "${#name}" -le "${network_zone_name_max}" ]]
+}
+
+# Read the entire bounded record; NULs, symlinks and incomplete reads fail closed.
+network_config_read() {
+  local -n _nc_content="${1}"
+  local -r file="${2}" limit="${3}"
+  local LC_ALL=C size
+  _nc_content=''
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  size="$(stat -c %s -- "${file}")" || return 1
+  [[ "${size}" =~ ^[0-9]+$ ]] && (( size <= limit )) || return 1
+  if IFS= read -r -d '' -n "$((limit + 1))" _nc_content < "${file}"; then
+    return 1
+  fi
+  (( ${#_nc_content} == size ))
+}
+
+network_zone_default() {
+  local content='' candidate
+  local -r file="${XDG_CONFIG_HOME:-${HOME}/.config}/virtdev/projects/${1}/zone"
+  if network_config_read content "${file}" 64; then
+    candidate="${content#"${content%%[![:space:]]*}"}"
+    candidate="${candidate%"${candidate##*[![:space:]]}"}"
+    candidate="${candidate,,}"
+    if network_zone_valid "${candidate}"; then
+      printf '%s\n' "${candidate}"
+      return 0
+    fi
+  fi
+  printf 'none\n'
+}
+
+network_zone_parse() {
+  local -r file="${1:?network_zone_parse: file required}"
+  local -n _zp_base="${2:?network_zone_parse: out_base required}"
+  local -n _zp_ports="${3:?network_zone_parse: out_ports required}"
+  local -n _zp_reason="${4:?network_zone_parse: out_reason required}"
+  _zp_base=""; _zp_ports=(); _zp_reason=""
+  # Byte-wise ASCII for every match below (the port [0-9] regex especially): under
+  # a UTF-8 locale [0-9] also collates non-ASCII digits, which would pass the regex
+  # and then choke the arithmetic compare with a misleading message.
+  local LC_ALL=C
+  local contents=''
+  network_config_read contents "${file}" 4096 \
+    || { _zp_reason="not an ordinary readable text file of at most 4096 bytes"; return 1; }
+  local line directive rest base_seen=0
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    line="${line%%#*}"                            # strip comment
+    line="${line#"${line%%[![:space:]]*}"}"       # ltrim
+    line="${line%"${line##*[![:space:]]}"}"       # rtrim
+    [[ -z "${line}" ]] && continue
+    read -r directive rest <<<"${line}"
+    case "${directive}" in
+      base)
+        (( base_seen )) && { _zp_reason="duplicate 'base' directive"; return 1; }
+        base_seen=1
+        [[ "${rest}" == *[[:space:]]* ]] \
+          && { _zp_reason="base takes exactly one zone, got '${rest}'"; return 1; }
+        [[ -v "network_zone_known[${rest}]" ]] \
+          || { _zp_reason="base must be a built-in zone (none|wan|lan|full), got '${rest}'"; return 1; }
+        _zp_base="${rest}"
+        ;;
+      port)
+        [[ "${#_zp_ports[@]}" -lt 64 ]] || { _zp_reason="too many port lines (max 64)"; return 1; }
+        local -a fields=()
+        read -r -a fields <<<"${rest}"
+        local pnum="${fields[0]:-}"
+        # 1-5 digits, no leading zero: bounds the value to <=99999 BEFORE the
+        # arithmetic compare, so a huge string cannot wrap a 64-bit bash integer
+        # back into range.
+        [[ "${pnum}" =~ ^[1-9][0-9]{0,4}$ ]] \
+          || { _zp_reason="port must be a 1-5 digit positive integer, got '${pnum:-<empty>}'"; return 1; }
+        (( pnum <= 65535 )) || { _zp_reason="port ${pnum} out of range (1-65535)"; return 1; }
+        [[ "${#fields[@]}" -ge 2 ]] \
+          || { _zp_reason="port ${pnum}: at least one protocol required (tcp and/or udp)"; return 1; }
+        local -a protos=()
+        local i tok
+        for (( i = 1; i < ${#fields[@]}; i++ )); do
+          tok="${fields[i]}"
+          case "${tok}" in
+            tcp|udp)
+              [[ " ${protos[*]} " == *" ${tok} "* ]] \
+                && { _zp_reason="port ${pnum}: duplicate protocol '${tok}'"; return 1; }
+              protos+=("${tok}") ;;
+            *) _zp_reason="port ${pnum}: unknown protocol '${tok}' (tcp|udp)"; return 1 ;;
+          esac
+        done
+        _zp_ports+=("${pnum} ${protos[*]}")
+        ;;
+      *)
+        _zp_reason="unknown directive '${directive}'"; return 1 ;;
+    esac
+  done <<< "${contents}"
+  (( base_seen )) || { _zp_reason="missing required 'base' directive"; return 1; }
+  return 0
+}
+
+# Resolve once into immutable argv before submitting the VM. A running backend
+# keeps this policy until restart, so editing a zone never alters existing flows.
+network_zone_command() {
+  local -n _nz_command="${1}"
+  local -r name="${2}"
+  local base='' reason='' entry port protocol
+  local -a ports=() fields=()
+  local -A seen=()
+  _nz_command=()
+  network_zone_name_valid "${name}" || return 1
+  if [[ -v "network_zone_known[${name}]" ]]; then
+    base="${name}"
+  else
+    network_zone_parse "${XDG_CONFIG_HOME:-${HOME}/.config}/virtdev/zones/${name}" \
+      base ports reason || { printf >&2 "Invalid zone '%s': %s\n" "${name}" "${reason}"; return 1; }
+  fi
+  _nz_command=("--zone=${base}")
+  for entry in "${ports[@]}"; do
+    read -r -a fields <<< "${entry}"
+    port="${fields[0]}"
+    for protocol in "${fields[@]:1}"; do
+      if [[ ! -v "seen[${port}:${protocol}]" ]]; then
+        _nz_command+=("--host-port=${port}:${protocol}")
+        seen["${port}:${protocol}"]=1
+      fi
+    done
+  done
+}
+
+network_zone_valid() {
+  local -a checked=()
+  network_zone_command checked "${1:-}" 2>/dev/null
+}
+
+network_zones_active() {
+  printf '%s\n' none wan lan full
+  local file name
+  for file in "${XDG_CONFIG_HOME:-${HOME}/.config}/virtdev/zones/"*; do
+    name="${file##*/}"
+    [[ ! -v "network_zone_known[${name}]" ]] || continue
+    network_zone_valid "${name}" && printf '%s\n' "${name}"
+  done
+  return 0
+}
+
+# Slices retain zone names for display and rebuilds. Admission lives entirely
+# in each backend; a slice supplies no network authority.
+network_slice_for() {
+  local -r zone="${1:?network_slice_for: zone required}"
+  network_zone_name_valid "${zone}" || error 64 <<<"network_slice_for: invalid zone name '${zone}'"
+  printf 'virtdevnet-%s.slice\n' "${zone}"
+}
+
+network_zone_from_slice() {
+  local -r slice="${1:-}"
+  local zone="${slice#virtdevnet-}"; zone="${zone#virtdev-}"; zone="${zone%.slice}"
+  [[ -n "${slice}" && ( "${slice}" == "virtdevnet-${zone}.slice" || "${slice}" == "virtdev-${zone}.slice" ) ]] && network_zone_valid "${zone}" \
+    || return 1
+  printf '%s\n' "${zone}"
+}
+
+network_zone_of_slice() {
+  network_zone_from_slice "${1:-}" || printf 'none\n'
+}
+
+network_slice_of_unit() {
+  local -r unit="${1:?network_slice_of_unit: unit required}"
+  systemctl --user show -p Slice --value "${unit}" 2>/dev/null || true
+}
+
+network_zone_of_unit() {
+  local -r unit="${1:?network_zone_of_unit: unit required}"
+  network_zone_of_slice "$(network_slice_of_unit "${unit}")"
+}
+
+network_zone_to_restore() {
+  network_zone_from_slice "${1:-}" || return 0
+}
+
+network_running_machine_units() {
+  local -a _run=("$@")
+  [[ "${#_run[@]}" -gt 0 ]] || return 0
+  local raw
+  raw="$("${_run[@]}" list-units --all --plain --no-legend 'virtdev-*.service' 2>/dev/null)" \
+    || return 1
+  local _frmu_unit _frmu_state
+  while IFS= read -r _frmu_unit; do
+    [[ -n "${_frmu_unit}" ]] || continue
+    [[ "${_frmu_unit}" == virtdev-firewall-pin@* ]] && continue
+    _frmu_state="$("${_run[@]}" show "${_frmu_unit}" -p ActiveState --value 2>/dev/null || true)"
+    case "${_frmu_state}" in
+      inactive|failed) ;;
+      *) printf '%s\n' "${_frmu_unit}" ;;  # active/activating/deactivating/… or unknown → alive
+    esac
+  done < <(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /\.service$/) { print $i; break } }' <<<"${raw}")
+  return 0
+}
+

@@ -1,8 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! Development executable. Production zones and launcher integration are
-//! separate migration work; no endpoint is allowed by default.
+//! Per-VM userspace networking. No guest egress is allowed by default.
 
 use core::{arch::global_asm, ffi::CStr, panic::PanicInfo};
 use linux::definitions::EPOLLIN;
@@ -57,7 +56,7 @@ const USAGE: &[u8] =
 #[unsafe(no_mangle)]
 unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     let argc = unsafe { *stack };
-    if !(2..=135).contains(&argc) {
+    if !(2..=136).contains(&argc) {
         message(USAGE);
         exit(2);
     }
@@ -69,6 +68,7 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
     let mut udp_endpoint = None;
     let mut inspection = None;
     let mut ssh = None;
+    let mut ready_fd = None;
     let mut policy = Policy::new(Zone::None);
     let mut zone = None;
     for &argument in &argv[1..] {
@@ -104,6 +104,15 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
             }
         } else if let Some(value) = bytes.strip_prefix(b"--inspect=") {
             if inspection.replace(value).is_some() {
+                message(USAGE);
+                exit(2);
+            }
+        } else if let Some(value) = bytes.strip_prefix(b"--ready-fd=") {
+            let parsed = core::str::from_utf8(value)
+                .ok()
+                .and_then(|text| text.parse::<i32>().ok())
+                .filter(|fd| *fd >= 0);
+            if parsed.is_none() || ready_fd.replace(parsed.unwrap()).is_some() {
                 message(USAGE);
                 exit(2);
             }
@@ -156,7 +165,15 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
         policy.base = zone;
         policy
     });
-    match run(path, endpoint, inspection, ssh, udp_endpoint, policy) {
+    match run(
+        path,
+        endpoint,
+        inspection,
+        ssh,
+        udp_endpoint,
+        policy,
+        ready_fd,
+    ) {
         Ok(()) => exit(0),
         Err(()) => {
             message(b"virtdev-net: backend stopped after transport or startup failure\n");
@@ -172,6 +189,7 @@ fn run(
     ssh: Option<u16>,
     udp_endpoint: Option<(IpAddress, u16)>,
     policy: Option<Policy>,
+    ready_fd: Option<i32>,
 ) -> Result<(), ()> {
     let now = monotonic_now().map_err(|_| ())?;
     let mut monitor = Monitor::new(inspection).map_err(|_| ())?;
@@ -215,9 +233,8 @@ fn run(
     accept_poller
         .add(listener.descriptor(), 0, EPOLLIN)
         .map_err(|_| ())?;
-    // Readiness records are for the development supervisor. The installed
-    // launcher will need an ownership-checked readiness channel of its own.
     message(b"virtdev-net: listening\n");
+    ready(ready_fd, b"listening\n")?;
     let deadline = now + Duration::from_secs(30);
     let stream = loop {
         if monotonic_now().map_err(|_| ())? >= deadline {
@@ -238,6 +255,13 @@ fn run(
     drop(listener);
     let mut reactor = Reactor::new(stream, &proxy).map_err(|_| ())?;
     message(b"virtdev-net: connected\n");
+    ready(ready_fd, b"connected\n")?;
+    if let Some(fd) = ready_fd {
+        // SAFETY: the inherited readiness descriptor is consumed by this process.
+        unsafe {
+            linux::system_calls::close(fd).map_err(|_| ())?;
+        }
+    }
     loop {
         if routes.as_ref().is_some_and(|routes| routes.changed()) {
             message(b"virtdev-net: host routing changed; restart required\n");
@@ -269,6 +293,21 @@ fn run(
                 .map_err(|_| ())?,
         }
     }
+}
+
+// Two small records on a private inherited pipe: first all listeners and policy
+// resources exist, then QEMU has connected and its reactor is installed. A short
+// or failed write aborts startup; no filesystem path is accepted as authority.
+fn ready(fd: Option<i32>, bytes: &[u8]) -> Result<(), ()> {
+    if let Some(fd) = fd {
+        // SAFETY: bytes is readable throughout this bounded write.
+        let count = unsafe { linux::system_calls::write(fd, bytes.as_ptr(), bytes.len()) }
+            .map_err(|_| ())?;
+        if count != bytes.len() {
+            return Err(());
+        }
+    }
+    Ok(())
 }
 
 fn message(bytes: &[u8]) {

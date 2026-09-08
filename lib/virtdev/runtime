@@ -20,6 +20,7 @@ readonly runtime_launch_phase_name=launch.phase
 readonly runtime_launch_phase_tmp_name=launch.phase.tmp
 readonly runtime_launch_phase_shim=shim
 readonly runtime_launch_phase_qemu=qemu
+readonly runtime_network_state_name=network.state
 readonly runtime_socket_path_max=107
 
 # Global because import() sources libraries from inside a function.
@@ -43,6 +44,11 @@ declare -gra runtime_control_basenames=(
   "${runtime_port_tmp_name}"
   "${runtime_launch_phase_name}"
   "${runtime_launch_phase_tmp_name}"
+  "${runtime_network_state_name}"
+  "${runtime_network_state_name}.tmp"
+  network.owner
+  network.stopped
+  network.stopped.tmp
 )
 
 runtime_monitor_sock() {
@@ -71,6 +77,46 @@ runtime_port_tmp_file() {
 
 runtime_launch_phase_file() {
   printf '%s' "${1}/${runtime_launch_phase_name}"
+}
+
+# PID plus kernel start ticks prevents stale records from following PID reuse.
+# Only the supervisor writes network.state in the private runtime directory.
+runtime_process_identity() {
+  local -r pid="${1}"
+  local raw
+  local -a fields=()
+  [[ "${pid}" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+  IFS= read -r raw < "/proc/${pid}/stat" 2>/dev/null || return 1
+  read -r -a fields <<< "${raw##*) }"
+  (( ${#fields[@]} >= 20 )) || return 1
+  [[ "${fields[0]}" != Z && "${fields[0]}" != X && "${fields[19]}" =~ ^[0-9]+$ ]] \
+    || return 1
+  printf '%s' "${fields[19]}"
+}
+
+runtime_network_publish() {
+  local -r dir="${1}" state="${2}" pid="${3}" identity="${4}" port="${5}"
+  local -r file="${dir}/${runtime_network_state_name}"
+  case "${state}" in listening|ready|offline) ;; *) return 1 ;; esac
+  runtime_remove_artifact "${file}.tmp" || return 1
+  printf 'v1 %s %s %s %s\n' "${state}" "${pid}" "${identity}" "${port}" \
+    > "${file}.tmp" && mv -T -- "${file}.tmp" "${file}"
+}
+
+runtime_network_ready() {
+  local -r file="${1}/${runtime_network_state_name}" expected_port="${2:-}"
+  local version state pid identity port extra size
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  size="$(stat -c %s -- "${file}" 2>/dev/null)" || return 1
+  (( size > 0 && size <= 96 )) || return 1
+  read -r version state pid identity port extra < "${file}" || return 1
+  [[ "${version}" == v1 && "${state}" == ready && -z "${extra}" \
+      && "${identity}" =~ ^[0-9]+$ && "${port}" =~ ^[0-9]{1,5}$ ]] || return 1
+  [[ -z "${expected_port}" || "${port}" == "${expected_port}" ]] || return 1
+  # Also reject additional lines or NULs instead of trusting their first record.
+  (( size == ${#version} + ${#state} + ${#pid} + ${#identity} + ${#port} + 5 )) \
+    || return 1
+  [[ "$(runtime_process_identity "${pid}" 2>/dev/null)" == "${identity}" ]]
 }
 
 runtime_launch_phase_publish() {
@@ -105,6 +151,16 @@ runtime_launch_phase_read() {
       ;;
     *) return 1 ;;
   esac
+}
+
+# Direct (non-systemd) installer cleanup also needs proof that the supervisor
+# reaped both of its children. Missing proof preserves staging after SIGKILL.
+runtime_network_terminal() {
+  local -r dir="${1}"
+  [[ -e "${dir}/network.owner" || -L "${dir}/network.owner" ]] || return 0
+  [[ -f "${dir}/network.owner" && ! -L "${dir}/network.owner" \
+      && -f "${dir}/network.stopped" && ! -L "${dir}/network.stopped" ]] || return 1
+  cmp -s -- "${dir}/network.owner" "${dir}/network.stopped"
 }
 
 # Socket-only cleanup must preserve an already-published port.
