@@ -50,8 +50,10 @@ all: $(compiled_helpers) $(network_helper) $(inspection_helper) $(manpages)
 
 # Cargo tracks the complete vendored/path dependency graph. A single release
 # build supplies the exact executable used in the source tree and install image.
+# Pin its output directory so Cargo configuration cannot redirect the build away
+# from the executable copied below.
 $(network_helper): FORCE
-	$(CARGO) build --manifest-path network/Cargo.toml --package network-linux --features runtime --release --locked --offline
+	$(CARGO) build --manifest-path network/Cargo.toml --target-dir network/target --package network-linux --features runtime --release --locked --offline
 	install -m 0755 network/target/release/virtdev-net $@
 
 $(inspection_helper): network/tools/inspect_packets.py
@@ -114,9 +116,9 @@ check: $(compiled_helpers) $(network_helper) $(inspection_helper)
 		shellcheck "$${script}"; \
 	done
 	bash tests/run
-	cargo fmt --manifest-path network/Cargo.toml -p network -p network-linux -- --check
-	cargo build --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline
-	cargo test --manifest-path network/Cargo.toml --workspace --features runtime --locked --offline
+	$(CARGO) fmt --manifest-path network/Cargo.toml -p network -p network-linux -- --check
+	$(CARGO) build --manifest-path network/Cargo.toml --target-dir network/target --workspace --features runtime --locked --offline
+	$(CARGO) test --manifest-path network/Cargo.toml --target-dir network/target --workspace --features runtime --locked --offline
 	python3 -B -m unittest discover -s network/tools -p 'test_*.py'
 
 .PHONY: all install clean check FORCE
