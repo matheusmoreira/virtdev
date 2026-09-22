@@ -58,6 +58,8 @@ fi
 for phase_artifact in "${phase_file}" "${phase_tmp}" \
     "${runtime_dir}/${runtime_network_state_name}" \
     "${runtime_dir}/${runtime_network_state_name}.tmp" \
+    "${runtime_dir}/${runtime_qemu_state_name}" \
+    "${runtime_dir}/${runtime_qemu_state_name}.tmp" \
     "${runtime_dir}/network.owner" "${runtime_dir}/network.stopped" \
     "${runtime_dir}/network.stopped.tmp"; do
   if [[ ( -e "${phase_artifact}" || -L "${phase_artifact}" ) \
@@ -90,7 +92,10 @@ backend_argv=("${backend}" "--socket=${socket}" --ready-fd=1 "${policy_argv[@]}"
 
 runtime_remove_artifact "${runtime_dir}/network.stopped"
 runtime_remove_artifact "${runtime_dir}/network.stopped.tmp"
-printf 'v1 %s %s\n' "$$" "$(runtime_process_identity "$$")" > "${runtime_dir}/network.owner"
+runtime_remove_artifact "${runtime_dir}/${runtime_qemu_state_name}"
+runtime_remove_artifact "${runtime_dir}/${runtime_qemu_state_name}.tmp"
+supervisor_identity="$(runtime_process_identity "$$")"
+printf 'v1 %s %s\n' "$$" "${supervisor_identity}" > "${runtime_dir}/network.owner"
 backend_pid='' backend_identity='' qemu_pid='' qemu_identity=''
 spawning=0 pending_signal=0
 # A trap can run immediately after an asynchronous command, before $! is saved.
@@ -182,6 +187,10 @@ spawning=1
 qemu_pid=$!
 qemu_identity="$(runtime_process_identity "${qemu_pid}" 2>/dev/null || true)"
 spawn_complete
+if [[ -n "${qemu_identity}" ]]; then
+  runtime_qemu_publish "${runtime_dir}" "$$" "${supervisor_identity}" \
+    "${qemu_pid}" "${qemu_identity}"
+fi
 record=''
 if ! IFS= read -r -t 5 -u "${ready_fd}" record || [[ "${record}" != connected ]]; then
   qemu_state=0

@@ -21,6 +21,7 @@ readonly runtime_launch_phase_tmp_name=launch.phase.tmp
 readonly runtime_launch_phase_shim=shim
 readonly runtime_launch_phase_qemu=qemu
 readonly runtime_network_state_name=network.state
+readonly runtime_qemu_state_name=qemu.state
 readonly runtime_socket_path_max=107
 
 # Global because import() sources libraries from inside a function.
@@ -46,6 +47,8 @@ declare -gra runtime_control_basenames=(
   "${runtime_launch_phase_tmp_name}"
   "${runtime_network_state_name}"
   "${runtime_network_state_name}.tmp"
+  "${runtime_qemu_state_name}"
+  "${runtime_qemu_state_name}.tmp"
   network.owner
   network.stopped
   network.stopped.tmp
@@ -120,6 +123,34 @@ runtime_network_ready() {
   (( size == ${#version} + ${#state} + ${#pid} + ${#identity} + ${#port} + 5 )) \
     || return 1
   [[ "$(runtime_process_identity "${pid}" 2>/dev/null)" == "${identity}" ]]
+}
+
+# QEMU remains a child of the service main process. Bind its identity to that
+# supervisor so a record from a different service incarnation is never reused.
+runtime_qemu_publish() {
+  local -r dir="${1}" owner="${2}" owner_identity="${3}" pid="${4}" identity="${5}"
+  local -r file="${dir}/${runtime_qemu_state_name}"
+  [[ "${owner}" =~ ^[1-9][0-9]{0,9}$ && "${pid}" =~ ^[1-9][0-9]{0,9}$ \
+      && "${owner_identity}" =~ ^[0-9]+$ && "${identity}" =~ ^[0-9]+$ ]] || return 1
+  runtime_remove_artifact "${file}.tmp" || return 1
+  printf 'v1 %s %s %s %s\n' "${owner}" "${owner_identity}" "${pid}" "${identity}" \
+    > "${file}.tmp" && mv -T -- "${file}.tmp" "${file}"
+}
+
+runtime_qemu_pid() {
+  local -r file="${1}/${runtime_qemu_state_name}" expected_owner="${2}"
+  local version owner owner_identity pid identity extra size
+  [[ -f "${file}" && ! -L "${file}" ]] || return 1
+  size="$(stat -c %s -- "${file}" 2>/dev/null)" || return 1
+  (( size > 0 && size <= 128 )) || return 1
+  read -r version owner owner_identity pid identity extra < "${file}" || return 1
+  [[ "${version}" == v1 && -z "${extra}" && "${owner}" == "${expected_owner}" \
+      && "${owner_identity}" =~ ^[0-9]+$ && "${identity}" =~ ^[0-9]+$ ]] || return 1
+  (( size == ${#version} + ${#owner} + ${#owner_identity} + ${#pid} + ${#identity} + 5 )) \
+    || return 1
+  [[ "$(runtime_process_identity "${owner}" 2>/dev/null)" == "${owner_identity}" \
+      && "$(runtime_process_identity "${pid}" 2>/dev/null)" == "${identity}" ]] || return 1
+  printf '%s\n' "${pid}"
 }
 
 runtime_launch_phase_publish() {

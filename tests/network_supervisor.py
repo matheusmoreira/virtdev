@@ -85,6 +85,33 @@ class Supervisor(unittest.TestCase):
                 self.assertNotEqual(self.proof(), 0)
                 (self.path/'network.sock').unlink()
 
+    def test_qemu_identity_is_bound_to_current_supervisor_and_child(self):
+        supervisor = self.launch()
+        self.until(self.ready)
+        qemu = int((self.path/'qemu.pid').read_text())
+        record_file = self.path/'qemu.state'
+        original = record_file.read_bytes()
+
+        def query(owner):
+            return subprocess.run(['bash', '-c',
+                'source "$1/lib/virtdev/import"; import runtime; runtime_qemu_pid "$2" "$3"',
+                'probe', str(ROOT), str(self.path), str(owner)], capture_output=True, text=True)
+
+        result = query(supervisor.pid)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, str(qemu)+'\n')
+        self.assertNotEqual(query(supervisor.pid+1).returncode, 0)
+        for field in (2, 4):
+            stale = original.decode().split()
+            stale[field] = str(int(stale[field])+1)
+            record_file.write_text(' '.join(stale)+'\n')
+            self.assertNotEqual(query(supervisor.pid).returncode, 0)
+        for suffix in (b'\n', b'\0', b'extra\n'):
+            record_file.write_bytes(original+suffix)
+            self.assertNotEqual(query(supervisor.pid).returncode, 0)
+        record_file.write_bytes(original)
+        self.assertEqual(query(supervisor.pid).stdout, str(qemu)+'\n')
+
     def test_bound_port_fails_before_qemu(self):
         with socket.socket() as listener:
             listener.bind(('127.0.0.1', 0)); listener.listen()

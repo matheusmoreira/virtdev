@@ -43,6 +43,12 @@ if lifecycle_publish_ready "${runtime}" 2222; then exit 1; fi
 lifecycle_publish_ready "${runtime}" "${port}"
 [[ "$(< "${runtime}/port")" == "${port}" ]]
 [[ "$("${repository}/bin/virtdev-status" "${project}")" == running ]]
+qemu_pid="$("${repository}/bin/virtdev-pid" "${project}")"
+owner="$(systemctl --user show "${unit}" --property=ExecMainPID --value)"
+[[ "${qemu_pid}" != "${owner}" ]]
+[[ "$(ps -o ppid= -p "${qemu_pid}" | tr -d ' ')" == "${owner}" ]]
+mapfile -d '' -t qemu_argv < "/proc/${qemu_pid}/cmdline"
+[[ " ${qemu_argv[*]} " == *" ${repository}/tests/network_control_peer.py "* ]]
 read -r _ _ backend_pid _ _ < "${runtime}/network.state"
 mapfile -d '' -t backend_argv < "/proc/${backend_pid}/cmdline"
 [[ " ${backend_argv[*]} " == *' --zone=none '* \
@@ -55,8 +61,10 @@ for _ in {1..100}; do
 done
 [[ "$(systemctl --user is-active "${unit}")" == active ]]
 [[ "$("${repository}/bin/virtdev-status" "${project}")" == running-offline ]]
+[[ "$("${repository}/bin/virtdev-pid" "${project}")" == "${qemu_pid}" ]]
 qmp_query_running_once "${runtime}/qmp.sock" 2
 lifecycle_stop_and_clean "${unit}" "${runtime}" 5
 [[ ! -e "${runtime}/network.sock" && ! -e "${runtime}/network.state" ]]
+[[ ! -e "${runtime}/qemu.state" ]]
 printf 'ok - real systemd/QMP readiness, backend death, offline status and terminal cleanup\n'
 printf 'ok - service uses the caller configuration root and preserves literal dollar paths\n'
