@@ -151,7 +151,7 @@ if (( status != 10 )); then
   cat "${output}" >&2
   exit 1
 fi
-if ! grep -Fq 'QEMU exited with status 42' "${output}"; then
+if ! grep -Fq 'supervisor exit status 42' "${output}"; then
   printf 'installer ignored or obscured the post-complete QEMU status\n' >&2
   cat "${output}" >&2
   exit 1
