@@ -4,6 +4,27 @@
 set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
-import error
+import error arguments integer
+# shellcheck disable=SC2034  # schema is consumed by the shared parser
+declare -A spec=([socket]=required [pcap]=value [max-bytes]=value [max-packets]=value)
+# shellcheck disable=SC2034
+declare -A spec_placeholders=([socket]=path [pcap]=path [max-bytes]=bytes [max-packets]=count)
+# shellcheck disable=SC2034
+declare -a spec_positionals=()
+declare -A flags=([max-bytes]=16777216 [max-packets]=0)
+# shellcheck disable=SC2034  # parser validates the empty positional schema
+declare -a positional=()
+arguments_parse spec flags positional "$@"
+[[ -n "${flags[socket]}" ]] || error 64 <<<'--socket requires a nonempty path'
+if ! integer_is_bounded_positive "${flags[max-bytes]}" 9223372036854775807 \
+    || (( flags[max-bytes] < 24 )); then
+  error 64 <<<'--max-bytes must be a decimal integer from 24 to 9223372036854775807'
+fi
+[[ "${flags[max-packets]}" == 0 ]] \
+  || integer_is_bounded_positive "${flags[max-packets]}" 9223372036854775807 \
+  || error 64 <<<'--max-packets must be a decimal integer from 0 to 9223372036854775807'
+declare -a collector=(--socket "${flags[socket]}" --max-bytes "${flags[max-bytes]}"
+  --max-packets "${flags[max-packets]}")
+[[ -z "${flags[pcap]}" ]] || collector+=(--pcap "${flags[pcap]}")
 command -v python3 &>/dev/null || error 3 <<<'Packet inspection requires python: pacman -S python'
-exec python3 "${virtdev_libexec_directory}/virtdev-inspect-packets" "$@"
+exec python3 "${virtdev_libexec_directory}/virtdev-inspect-packets" "${collector[@]}"

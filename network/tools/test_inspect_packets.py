@@ -11,6 +11,22 @@ import inspect_packets as inspect
 
 
 class InspectionTests(unittest.TestCase):
+    def test_public_cli_uses_common_options_and_usage_status(self):
+        command = Path(__file__).resolve().parents[2] / "bin/virtdev-inspect"
+        for args in (["--unknown"], ["--socket="],
+                     ["--socket=/tmp/unused", "--max-bytes=23"],
+                     ["--socket=/tmp/unused", "--max-packets=-1"],
+                     ["--socket=/tmp/unused", "--max-bytes="],
+                     ["--socket=/tmp/unused", "--color=invalid"]):
+            with self.subTest(args=args):
+                result = subprocess.run([command, *args], capture_output=True, timeout=2)
+                self.assertEqual(result.returncode, 64, result.stderr)
+        result = subprocess.run([command, "--color=no", "--help"],
+                                capture_output=True, timeout=2)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"virtdev-inspect", result.stdout)
+        self.assertNotIn(b"virtdev-inspect-packets", result.stdout)
+
     def test_collector_exports_complete_pcap_with_size_cap(self):
         ip = bytearray(40)
         ip[0] = 0x45
@@ -25,7 +41,8 @@ class InspectionTests(unittest.TestCase):
             pcap = Path(directory) / "capture.pcap"
             limit = 24 + 16 + len(frame)
             process = subprocess.Popen(
-                [sys.executable, "-B", str(Path(inspect.__file__)), "--socket", str(path),
+                [str(Path(__file__).resolve().parents[2] / "bin/virtdev-inspect"),
+                 "--color=no", "--socket", str(path),
                  "--pcap", str(pcap), "--max-bytes", str(limit), "--max-packets", "2"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
