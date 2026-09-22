@@ -1,4 +1,9 @@
 //! Bounded IP datagrams and fragment assembly, independent of host I/O.
+use super::address::{guest_ipv4, unicast_destination};
+use super::frame::{
+    IPV4_FRAGMENT_PAYLOAD_LEN, IPV4_PAYLOAD_LEN, IPV6_FRAGMENT_PAYLOAD_LEN, IPV6_PAYLOAD_LEN,
+    MAX_FRAME_LEN,
+};
 use super::netstack::{GATEWAY_IP, GATEWAY_MAC};
 use super::{FlowKey, Protocol};
 use core::result::Result;
@@ -59,15 +64,7 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
             {
                 return Ok(None);
             }
-            let source = ip.src_addr().octets();
-            if source[..3] != [10, 0, 0] || !(2..=254).contains(&source[3]) {
-                return Err(());
-            }
-            if ip.dst_addr().is_unspecified()
-                || ip.dst_addr().is_multicast()
-                || ip.dst_addr().is_broadcast()
-                || ip.dst_addr() == Ipv4Address::new(10, 0, 0, 255)
-            {
+            if !guest_ipv4(ip.src_addr()) || !unicast_destination(ip.dst_addr().into()) {
                 return Err(());
             }
             (
@@ -88,8 +85,7 @@ pub fn parse(frame: &[u8]) -> Result<Option<Part<'_>>, ()> {
                 return Ok(None);
             }
             if !super::inspect::guest_ipv6(repr.src_addr)
-                || repr.dst_addr.is_unspecified()
-                || repr.dst_addr.is_multicast()
+                || !unicast_destination(repr.dst_addr.into())
             {
                 return Err(());
             }
@@ -321,20 +317,24 @@ impl Output {
         packet.fill_checksum(&key.dst_addr, &key.src_addr);
         Ok(())
     }
-    pub fn emit(&mut self, frame: &mut [u8; 1514]) -> Option<usize> {
+    pub fn emit(&mut self, frame: &mut [u8; MAX_FRAME_LEN]) -> Option<usize> {
         let key = self.key?;
         let fragmented = self.len
             > if matches!(key.src_addr, IpAddress::Ipv4(_)) {
-                1480
+                IPV4_PAYLOAD_LEN
             } else {
-                1460
+                IPV6_PAYLOAD_LEN
             };
         let capacity = if matches!(key.src_addr, IpAddress::Ipv4(_)) {
-            1480
+            if fragmented {
+                IPV4_FRAGMENT_PAYLOAD_LEN
+            } else {
+                IPV4_PAYLOAD_LEN
+            }
         } else if fragmented {
-            1448
+            IPV6_FRAGMENT_PAYLOAD_LEN
         } else {
-            1460
+            IPV6_PAYLOAD_LEN
         };
         let count = capacity.min(self.len - self.offset);
         let more = self.offset + count < self.len;

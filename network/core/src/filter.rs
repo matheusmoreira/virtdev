@@ -59,7 +59,9 @@ impl Policy {
     /// Preserve the existing built-in zones' disabled host-loopback map. A
     /// custom zone with host holes enables that map, then applies the same base.
     pub fn allows(&self, key: &FlowKey, host: bool) -> bool {
-        if loopback(host_destination(key.dst_addr)) && !self.hostmap() {
+        if !crate::stack::address::unicast_destination(key.dst_addr)
+            || (loopback(host_destination(key.dst_addr)) && !self.hostmap())
+        {
             return false;
         }
         if host
@@ -180,6 +182,48 @@ mod tests {
         assert!(!custom.allows(&key("8.8.8.8", Protocol::Tcp, 8080), false));
         for zone in [Zone::None, Zone::Wan, Zone::Lan, Zone::Full] {
             assert!(!Policy::new(zone).allows(&key("127.0.0.1", Protocol::Tcp, 8080), true));
+        }
+    }
+
+    #[test]
+    fn invalid_canonical_destinations_are_denied_in_every_zone() {
+        for address in [
+            "0.0.0.0",
+            "::ffff:0.0.0.0",
+            "::",
+            "224.0.0.5",
+            "::ffff:224.0.0.5",
+            "255.255.255.255",
+            "::ffff:255.255.255.255",
+            "10.0.0.255",
+            "::ffff:10.0.0.255",
+            "ff02::1",
+        ] {
+            for zone in [Zone::None, Zone::Wan, Zone::Lan, Zone::Full] {
+                for protocol in [Protocol::Tcp, Protocol::Udp, Protocol::Icmp] {
+                    for host in [false, true] {
+                        let k = key(address, protocol, 8080);
+                        let mut policy = Policy::new(zone);
+                        assert!(!policy.allows(&k, host), "{address} {zone:?} {protocol:?}");
+                        policy
+                            .add_port(HostPort {
+                                protocol: Protocol::Tcp,
+                                port: 8080,
+                            })
+                            .unwrap();
+                        policy
+                            .add_port(HostPort {
+                                protocol: Protocol::Udp,
+                                port: 8080,
+                            })
+                            .unwrap();
+                        assert!(
+                            !policy.allows(&k, host),
+                            "custom {address} {zone:?} {protocol:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

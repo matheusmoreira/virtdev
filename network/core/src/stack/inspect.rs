@@ -3,10 +3,11 @@
 //! Parsing uses smoltcp's checksum and fragment checks. Source classification
 //! also uses the configured link CIDR, so a reported SYN can enter the datapath.
 
+use super::address::{guest_ipv4, unicast_destination};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpProtocol, Ipv4Address, Ipv4Cidr,
-    Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr,
+    EthernetAddress, EthernetFrame, EthernetProtocol, IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr,
+    Ipv6Packet, Ipv6Repr, TcpControl, TcpPacket, TcpRepr,
 };
 
 /// Protocol is part of policy and flow identity: a TCP grant never admits UDP.
@@ -35,25 +36,7 @@ pub(super) enum IngressInspection {
     TcpSyn(FlowKey),
 }
 
-fn is_unicast(addr: Ipv4Address, link_cidr: Ipv4Cidr) -> bool {
-    !(addr.is_broadcast()
-        || addr.is_multicast()
-        || addr.is_unspecified()
-        || link_cidr.broadcast() == Some(addr))
-}
-
-fn is_guest_source(addr: Ipv4Address, link_cidr: Ipv4Cidr) -> bool {
-    is_unicast(addr, link_cidr)
-        && link_cidr.contains_addr(&addr)
-        && addr != link_cidr.network().address()
-        && addr != link_cidr.address()
-}
-
-pub(super) fn inspect_ingress(
-    frame: &[u8],
-    gateway_mac: EthernetAddress,
-    link_cidr: Ipv4Cidr,
-) -> IngressInspection {
+pub(super) fn inspect_ingress(frame: &[u8], gateway_mac: EthernetAddress) -> IngressInspection {
     let caps = ChecksumCapabilities::default();
 
     let Ok(eth) = EthernetFrame::new_checked(frame) else {
@@ -88,13 +71,16 @@ pub(super) fn inspect_ingress(
             let Ok(packet) = Ipv4Packet::new_checked(eth.payload()) else {
                 return IngressInspection::Other;
             };
+            if packet.header_len() != 20 {
+                return IngressInspection::InvalidDestination;
+            }
             let Ok(ip) = Ipv4Repr::parse(&packet, &caps) else {
                 return IngressInspection::Other;
             };
-            if !is_guest_source(ip.src_addr, link_cidr) {
+            if !guest_ipv4(ip.src_addr) {
                 return IngressInspection::InvalidSource;
             }
-            if !is_unicast(ip.dst_addr, link_cidr) {
+            if !unicast_destination(ip.dst_addr.into()) {
                 return IngressInspection::InvalidDestination;
             }
             (
@@ -123,7 +109,7 @@ pub(super) fn inspect_ingress(
             if !guest_ipv6(ip.src_addr) {
                 return IngressInspection::InvalidSource;
             }
-            if ip.dst_addr.is_multicast() || ip.dst_addr.is_unspecified() {
+            if !unicast_destination(ip.dst_addr.into()) {
                 return IngressInspection::InvalidDestination;
             }
             (
@@ -173,12 +159,8 @@ pub fn guest_ipv6(ip: smoltcp::wire::Ipv6Address) -> bool {
 }
 
 #[cfg(test)]
-fn peek_tcp_syn(
-    frame: &[u8],
-    gateway_mac: EthernetAddress,
-    link_cidr: Ipv4Cidr,
-) -> Option<FlowKey> {
-    match inspect_ingress(frame, gateway_mac, link_cidr) {
+fn peek_tcp_syn(frame: &[u8], gateway_mac: EthernetAddress) -> Option<FlowKey> {
+    match inspect_ingress(frame, gateway_mac) {
         IngressInspection::TcpSyn(flow) => Some(flow),
         IngressInspection::Other
         | IngressInspection::InvalidDestination
@@ -188,7 +170,7 @@ fn peek_tcp_syn(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_guest_source, is_unicast, peek_tcp_syn, FlowKey};
+    use super::{peek_tcp_syn, FlowKey};
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{
         EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, IpAddress, IpProtocol,
@@ -265,28 +247,10 @@ mod tests {
     }
 
     #[test]
-    fn is_unicast_classifies_addresses() {
-        assert!(is_unicast(SERVER_IP, LINK_CIDR));
-        assert!(!is_unicast(Ipv4Address::new(224, 0, 0, 5), LINK_CIDR));
-        assert!(!is_unicast(Ipv4Address::new(255, 255, 255, 255), LINK_CIDR));
-        assert!(!is_unicast(Ipv4Address::UNSPECIFIED, LINK_CIDR));
-        assert!(!is_unicast(Ipv4Address::new(10, 0, 0, 255), LINK_CIDR));
-    }
-
-    #[test]
-    fn guest_source_is_a_host_on_the_configured_link() {
-        assert!(is_guest_source(GUEST_IP, LINK_CIDR));
-        assert!(!is_guest_source(Ipv4Address::new(192, 0, 2, 1), LINK_CIDR));
-        assert!(!is_guest_source(Ipv4Address::new(10, 0, 0, 0), LINK_CIDR));
-        assert!(!is_guest_source(LINK_CIDR.address(), LINK_CIDR));
-        assert!(!is_guest_source(Ipv4Address::new(10, 0, 0, 255), LINK_CIDR));
-    }
-
-    #[test]
     fn peeks_a_tcp_syn() {
         let frame = craft(GUEST_IP, SERVER_IP, &syn());
         assert_eq!(
-            peek_tcp_syn(&frame, GW_MAC, LINK_CIDR),
+            peek_tcp_syn(&frame, GW_MAC),
             Some(FlowKey {
                 protocol: crate::stack::Protocol::Tcp,
                 src_addr: GUEST_IP.into(),
@@ -315,9 +279,9 @@ mod tests {
             &tcp_with_ports(TcpControl::Syn, None, 49152, 443),
         );
 
-        let baseline = peek_tcp_syn(&baseline, GW_MAC, LINK_CIDR).unwrap();
-        let changed_port = peek_tcp_syn(&changed_port, GW_MAC, LINK_CIDR).unwrap();
-        let changed_addr = peek_tcp_syn(&changed_addr, GW_MAC, LINK_CIDR).unwrap();
+        let baseline = peek_tcp_syn(&baseline, GW_MAC).unwrap();
+        let changed_port = peek_tcp_syn(&changed_port, GW_MAC).unwrap();
+        let changed_addr = peek_tcp_syn(&changed_addr, GW_MAC).unwrap();
         assert_ne!(baseline, changed_port);
         assert_ne!(baseline, changed_addr);
         assert_eq!(
@@ -341,8 +305,8 @@ mod tests {
     #[test]
     fn retransmitted_syn_has_the_same_flow_key() {
         let frame = craft(GUEST_IP, SERVER_IP, &syn());
-        let first = peek_tcp_syn(&frame, GW_MAC, LINK_CIDR);
-        let retry = peek_tcp_syn(&frame, GW_MAC, LINK_CIDR);
+        let first = peek_tcp_syn(&frame, GW_MAC);
+        let retry = peek_tcp_syn(&frame, GW_MAC);
         assert_eq!(first, retry);
     }
 
@@ -353,7 +317,7 @@ mod tests {
             SERVER_IP,
             &tcp(TcpControl::Syn, Some(TcpSeqNumber(1)), 80),
         );
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
@@ -363,7 +327,7 @@ mod tests {
             SERVER_IP,
             &tcp(TcpControl::None, Some(TcpSeqNumber(1)), 80),
         );
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
@@ -375,8 +339,8 @@ mod tests {
             ethertype: EthernetProtocol::Arp,
         }
         .emit(&mut EthernetFrame::new_unchecked(&mut arp[..]));
-        assert_eq!(peek_tcp_syn(&arp, GW_MAC, LINK_CIDR), None);
-        assert_eq!(peek_tcp_syn(&[0x00, 0x11, 0x22], GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&arp, GW_MAC), None);
+        assert_eq!(peek_tcp_syn(&[0x00, 0x11, 0x22], GW_MAC), None);
     }
 
     #[test]
@@ -386,7 +350,7 @@ mod tests {
         let mut frame = craft(GUEST_IP, SERVER_IP, &syn());
         frame[6] |= 1;
         assert_eq!(
-            inspect_ingress(&frame, GW_MAC, LINK_CIDR),
+            inspect_ingress(&frame, GW_MAC),
             IngressInspection::InvalidSource
         );
         let mut frame = vec![0; 62];
@@ -406,7 +370,7 @@ mod tests {
         .emit(&mut Ipv6Packet::new_unchecked(&mut frame[14..]));
         frame[54] = 6;
         assert_eq!(
-            inspect_ingress(&frame, GW_MAC, LINK_CIDR),
+            inspect_ingress(&frame, GW_MAC),
             IngressInspection::InvalidDestination
         );
     }
@@ -415,21 +379,21 @@ mod tests {
     fn ignores_a_frame_for_a_different_mac() {
         let mut frame = craft(GUEST_IP, SERVER_IP, &syn());
         frame[0..6].copy_from_slice(&[0x02, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA]);
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
     fn ignores_bad_ipv4_checksum() {
         let mut frame = craft(GUEST_IP, SERVER_IP, &syn());
         Ipv4Packet::new_unchecked(&mut frame[IP_OFF..]).set_checksum(0xDEAD);
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
     fn ignores_bad_tcp_checksum() {
         let mut frame = craft(GUEST_IP, SERVER_IP, &syn());
         TcpPacket::new_unchecked(&mut frame[TCP_OFF..]).set_checksum(0xDEAD);
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
@@ -438,19 +402,19 @@ mod tests {
         let mut ip = Ipv4Packet::new_unchecked(&mut frame[IP_OFF..]);
         ip.set_more_frags(true);
         ip.fill_checksum();
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
     fn ignores_non_unicast_source() {
         let frame = craft(Ipv4Address::new(224, 0, 0, 5), SERVER_IP, &syn());
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
     fn ignores_link_directed_broadcast_source() {
         let frame = craft(Ipv4Address::new(10, 0, 0, 255), SERVER_IP, &syn());
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
@@ -461,29 +425,29 @@ mod tests {
             LINK_CIDR.address(),
         ] {
             let frame = craft(source, SERVER_IP, &syn());
-            assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+            assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
         }
     }
 
     #[test]
     fn ignores_non_unicast_destination() {
         let frame = craft(GUEST_IP, Ipv4Address::new(255, 255, 255, 255), &syn());
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
 
         let frame = craft(GUEST_IP, Ipv4Address::new(10, 0, 0, 255), &syn());
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 
     #[test]
     fn ignores_zero_ports() {
         let frame = craft(GUEST_IP, SERVER_IP, &tcp(TcpControl::Syn, None, 0));
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
 
         let frame = craft(
             GUEST_IP,
             SERVER_IP,
             &tcp_with_ports(TcpControl::Syn, None, 0, 80),
         );
-        assert_eq!(peek_tcp_syn(&frame, GW_MAC, LINK_CIDR), None);
+        assert_eq!(peek_tcp_syn(&frame, GW_MAC), None);
     }
 }

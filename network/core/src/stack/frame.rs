@@ -5,8 +5,19 @@
 
 const PREFIX_LEN: usize = 4;
 
-/// Largest accepted Ethernet frame: a 14-byte header plus the 1500-byte IP MTU.
-pub const MAX_FRAME_LEN: usize = 1514;
+/// IP MTU advertised on the private link.
+pub const LINK_MTU: usize = 1500;
+
+/// Largest accepted Ethernet frame: a 14-byte header plus the link MTU.
+pub const MAX_FRAME_LEN: usize = 14 + LINK_MTU;
+
+/// Payload limits without IPv4 options or IPv6 extension headers.
+pub const IPV4_PAYLOAD_LEN: usize = LINK_MTU - 20;
+pub const IPV6_PAYLOAD_LEN: usize = LINK_MTU - 40;
+
+/// Each nonfinal fragment carries a multiple of eight payload bytes.
+pub const IPV4_FRAGMENT_PAYLOAD_LEN: usize = IPV4_PAYLOAD_LEN / 8 * 8;
+pub const IPV6_FRAGMENT_PAYLOAD_LEN: usize = (IPV6_PAYLOAD_LEN - 8) / 8 * 8;
 
 /// Capacity needed for one maximum-sized framed packet.
 pub const MAX_WIRE_FRAME_LEN: usize = PREFIX_LEN + MAX_FRAME_LEN;

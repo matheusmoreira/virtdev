@@ -18,7 +18,7 @@ pub const GUEST_IP: Ipv4Address = Ipv4Address::new(10, 0, 0, 2);
 pub const GATEWAY_V6: Ipv6Address = Ipv6Address::new(0xfd00, 0x7664, 0, 0, 0, 0, 0, 1);
 pub const LINK_LOCAL_V6: Ipv6Address = Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
 
-const LINK_CIDR: Ipv4Cidr = Ipv4Cidr::new(GATEWAY_IP, 24);
+pub(super) const LINK_CIDR: Ipv4Cidr = Ipv4Cidr::new(GATEWAY_IP, 24);
 
 /// The gateway MAC we present to the guest. Locally-administered (bit `0x02` of
 /// the first octet) and unicast; otherwise arbitrary.
@@ -99,7 +99,7 @@ impl NetStack {
             }
             return Ok(IngestOutcome::Queued);
         }
-        let inspection = inspect_ingress(frame, GATEWAY_MAC, LINK_CIDR);
+        let inspection = inspect_ingress(frame, GATEWAY_MAC);
         match inspection {
             IngressInspection::InvalidDestination => {
                 return Ok(IngestOutcome::DroppedInvalidDestination);

@@ -1,4 +1,5 @@
 //! IPv6 router advertisements on the private link, with bounded timer state.
+use super::frame::LINK_MTU;
 use super::netstack::{GATEWAY_MAC, GATEWAY_V6, LINK_LOCAL_V6};
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::time::{Duration, Instant};
@@ -77,7 +78,7 @@ impl Router {
             reachable_time: Duration::ZERO,
             retrans_time: Duration::ZERO,
             lladdr: Some(GATEWAY_MAC.into()),
-            mtu: Some(1500),
+            mtu: Some(LINK_MTU as u32),
             prefix_info: Some(NdiscPrefixInformation {
                 prefix_len: 64,
                 flags: NdiscPrefixInfoFlags::ON_LINK | NdiscPrefixInfoFlags::ADDRCONF,

@@ -1,5 +1,6 @@
 //! Small ICMP errors for admitted UDP flows. Policy denial remains silent.
 use super::{
+    frame::MAX_FRAME_LEN,
     netstack::{GATEWAY_IP, GATEWAY_MAC, GATEWAY_V6},
     FlowKey,
 };
@@ -20,7 +21,7 @@ pub struct UdpError {
     pub failure: Failure,
 }
 impl UdpError {
-    pub fn emit(self, out: &mut [u8; 1514]) -> usize {
+    pub fn emit(self, out: &mut [u8; MAX_FRAME_LEN]) -> usize {
         let caps = ChecksumCapabilities::default();
         out[..110].fill(0);
         let (len, ipv6) = match (self.key.src_addr, self.key.dst_addr) {
@@ -127,7 +128,7 @@ mod tests {
                 udp: [3, 232, 7, 208, 0, 16, 0, 0],
                 failure: Failure::TooBig(1280),
             };
-            let mut frame = [0; 1514];
+            let mut frame = [0; MAX_FRAME_LEN];
             let len = error.emit(&mut frame);
             if ipv6 {
                 let ip = Ipv6Packet::new_checked(&frame[14..len]).unwrap();
