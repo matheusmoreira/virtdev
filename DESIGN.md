@@ -422,7 +422,9 @@ weaken the security boundary.
 Project VMs run as transient systemd user services:
 
 ```
-systemd-run --user --unit=virtdev-<project> -- qemu-system-x86_64 ...
+systemd-run --user --unit=virtdev-<project> -- \
+  /usr/libexec/virtdev/virtdev-netexec --runtime-dir <project-directory> \
+  --zone <resolved-zone> --forward <ssh-port> -- qemu-system-x86_64 ...
 ```
 
 Because VMs are `--user` units, they live under the user's systemd manager.

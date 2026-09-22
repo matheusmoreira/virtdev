@@ -18,7 +18,7 @@ impl Drop for Descriptor {
     }
 }
 
-/// An owned, nonblocking IPv4 TCP socket. Dropping it closes the descriptor.
+/// An owned, nonblocking IPv4/IPv6 TCP socket. Dropping it closes the descriptor.
 pub struct TcpSocket {
     fd: Descriptor,
     connected: bool,
@@ -110,7 +110,7 @@ impl TcpSocket {
             0,
         )?);
 
-        // SAFETY: addr contains a fully initialized Linux IPv4 socket address
+        // SAFETY: addr contains a fully initialized Linux address for its family
         // and remains readable for the call. fd is open and owned here.
         let connected = match unsafe { sys::connect(fd.0, addr.as_ptr(), len) } {
             Ok(()) => true,

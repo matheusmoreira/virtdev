@@ -68,7 +68,7 @@ struct Slot {
     flow: Option<Flow>,
 }
 
-/// One guest interface and a fixed pool of independent IPv4/TCP flows.
+/// One guest interface and a fixed pool of independent IPv4/IPv6 TCP flows.
 pub struct TcpProxy<'a, const FLOWS: usize> {
     stack: NetStack,
     sockets: SocketSet<'a>,

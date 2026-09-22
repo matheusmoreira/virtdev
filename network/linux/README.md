@@ -6,7 +6,9 @@ replacement backend. It uses `network` for the guest packet stack and
 `getsockname` and `sendmsg` through liblinux's raw syscall macro because the
 dependency has no wrappers for those calls. It has a freestanding executable
 and a bounded QEMU Unix stream reactor. `make install`
-installs it with the supervisor used by every VM launch path.
+installs it with the supervisor used by every VM launch path. Make uses `jq`
+to select the executable reported by Cargo, including when a configured target
+triple changes its output path.
 
 The Cargo path dependency expects `liblinux` beside the virtdev checkout:
 
@@ -107,7 +109,9 @@ External ICMP/ICMPv6 echo requests use Linux's unprivileged datagram ping socket
 under the same zone admission. A fixed pool tracks eight pending sequences per
 flow, each expiring ten seconds after its most recent accepted request. Replies
 preserve the guest identifier, sequence and payload; incoming host identifiers
-never become guest-visible flow identity.
+never become guest-visible flow identity. IPv4-mapped IPv6 echo destinations
+use IPv4 ICMP on the host socket and return ICMPv6 replies with the mapped
+destination as their source and a recomputed checksum.
 The host's `ping_group_range` controls availability. Echoes to the local gateway
 stay local. Fragmented external echo requests are currently unsupported.
 
