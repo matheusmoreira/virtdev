@@ -92,6 +92,21 @@ runtime_remove_artifact "${runtime_dir}/network.stopped"
 runtime_remove_artifact "${runtime_dir}/network.stopped.tmp"
 printf 'v1 %s %s\n' "$$" "$(runtime_process_identity "$$")" > "${runtime_dir}/network.owner"
 backend_pid='' backend_identity='' qemu_pid='' qemu_identity=''
+spawning=0 pending_signal=0
+# A trap can run immediately after an asynchronous command, before $! is saved.
+# Defer its exit until ownership is registered; never ignore the signal.
+# shellcheck disable=SC2329  # signal traps
+signal_exit() {
+  if (( spawning )); then
+    (( pending_signal )) || pending_signal="${1}"
+  else
+    exit "${1}"
+  fi
+}
+spawn_complete() {
+  spawning=0
+  (( ! pending_signal )) || exit "${pending_signal}"
+}
 terminate_child() {
   local -r pid="${1}" identity="${2}"
   [[ -n "${pid}" ]] || return 0
@@ -123,7 +138,9 @@ terminate_child() {
 # shellcheck disable=SC2329  # EXIT trap
 cleanup() {
   trap '' HUP INT TERM
-  local complete=1
+  # An unexpected error during spawn must preserve controls, even if no PID
+  # has reached its ownership variable yet.
+  local complete=$(( ! spawning ))
   terminate_child "${qemu_pid}" "${qemu_identity}" || complete=0
   terminate_child "${backend_pid}" "${backend_identity}" || complete=0
   if [[ -n "${backend_identity}" ]]; then
@@ -139,15 +156,19 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
-trap 'exit 129' HUP
+trap 'signal_exit 143' TERM
+trap 'signal_exit 130' INT
+trap 'signal_exit 129' HUP
 
 # The exec preserves the coprocess PID; only this child owns the pipe writer.
+spawning=1
 coproc NETWORK { exec "${backend_argv[@]}"; }
-backend_pid="${NETWORK_PID}"
-exec {ready_fd}<&"${NETWORK[0]}"
+backend_pid=$!
 backend_identity="$(runtime_process_identity "${backend_pid}" 2>/dev/null || true)"
+spawn_complete
+[[ -n "${NETWORK[0]:-}" ]] \
+  || error "${network_init_failure_exit_code}" <<<'Network backend exited before listener readiness.'
+exec {ready_fd}<&"${NETWORK[0]}"
 record=''
 if [[ -z "${backend_identity}" ]] || ! IFS= read -r -t 5 -u "${ready_fd}" record \
     || [[ "${record}" != listening ]]; then
@@ -156,9 +177,11 @@ fi
 runtime_network_publish "${runtime_dir}" listening "${backend_pid}" \
   "${backend_identity}" "${forward_port:-0}"
 runtime_launch_phase_publish "${phase_file}" "${runtime_launch_phase_qemu}"
+spawning=1
 "$@" &
 qemu_pid=$!
 qemu_identity="$(runtime_process_identity "${qemu_pid}" 2>/dev/null || true)"
+spawn_complete
 record=''
 if ! IFS= read -r -t 5 -u "${ready_fd}" record || [[ "${record}" != connected ]]; then
   qemu_state=0

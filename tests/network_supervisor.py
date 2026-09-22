@@ -33,13 +33,13 @@ class Supervisor(unittest.TestCase):
         for log in self.logs: log.close()
         self.temp.cleanup()
 
-    def launch(self, mode='wait', port=None, command=None):
+    def launch(self, mode='wait', port=None, command=None, env=None):
         args = [str(PREFIX/'libexec/virtdev/virtdev-netexec'), '--runtime-dir', str(self.path), '--zone', 'none']
         if port is not None: args += ['--forward', str(port)]
         if command is None:
             command = [sys.executable, '-c', CONNECT, str(self.path/'network.sock'), str(self.path/'qemu.pid'), mode]
         log = (self.path/f'log-{len(self.logs)}').open('wb'); self.logs.append(log)
-        child = subprocess.Popen([*args, '--', *command], stdout=log, stderr=subprocess.STDOUT)
+        child = subprocess.Popen([*args, '--', *command], stdout=log, stderr=subprocess.STDOUT, env=env)
         self.children.append(child)
         return child
 
@@ -106,6 +106,47 @@ class Supervisor(unittest.TestCase):
             before = (self.path/'network.sock').stat().st_ino
             self.assertEqual(self.launch().wait(timeout=3), 1)
             self.assertEqual((self.path/'network.sock').stat().st_ino, before)
+
+    def test_signal_during_child_registration_reaps_before_terminal_proof(self):
+        # DEBUG runs at the real Bash command boundary after a fork and before
+        # its PID assignment. Stop there to make the signal interleaving exact.
+        gate = self.path/'spawn-gate.bash'
+        gate.write_text('''
+trap 'if [[ "${BASH_COMMAND}" == "${VIRTDEV_TEST_SPAWN_GATE}" ]]; then
+  printf "%s\\n" "$!" > "${VIRTDEV_TEST_SPAWN_PID}"
+  kill -STOP "$$"
+fi' DEBUG
+''')
+        for assignment in ('backend_pid=$!', 'qemu_pid=$!'):
+            for interruption in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(assignment=assignment, signal=interruption):
+                    pid_file = self.path/'spawned.pid'
+                    env = dict(os.environ, BASH_ENV=str(gate),
+                               VIRTDEV_TEST_SPAWN_GATE=assignment,
+                               VIRTDEV_TEST_SPAWN_PID=str(pid_file))
+                    supervisor = self.launch(env=env)
+                    self.until(pid_file.exists)
+                    owned_pid = int(pid_file.read_text())
+                    owned_fd = os.pidfd_open(owned_pid)
+                    try:
+                        os.kill(supervisor.pid, interruption)
+                        os.kill(supervisor.pid, signal.SIGCONT)
+                        self.assertEqual(supervisor.wait(timeout=7), 128+interruption)
+                        self.assertFalse(Path(f'/proc/{owned_pid}').exists(),
+                                         'stopped proof must follow child reaping')
+                        self.assertEqual((self.path/'network.owner').read_bytes(),
+                                         (self.path/'network.stopped').read_bytes())
+                    finally:
+                        if supervisor.poll() is None:
+                            os.kill(supervisor.pid, signal.SIGCONT)
+                            supervisor.kill(); supervisor.wait()
+                        # On a failed assertion, reap/kill only this fixture's
+                        # owned survivor; never leave a failed race probe alive.
+                        try: signal.pidfd_send_signal(owned_fd, signal.SIGKILL)
+                        except ProcessLookupError: pass
+                        finally: os.close(owned_fd)
+                    pid_file.unlink()
+                    (self.path/'network.sock').unlink(missing_ok=True)
 
 if __name__ == '__main__':
     unittest.main()
