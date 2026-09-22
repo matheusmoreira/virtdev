@@ -88,6 +88,8 @@ declare -a expected_base=(
   -o ControlMaster=no
   -o ControlPath=none
   -o ControlPersist=no
+  -o ServerAliveInterval=60
+  -o ServerAliveCountMax=3
   -o LogLevel=ERROR
 )
 
@@ -167,6 +169,8 @@ if (( ${#effective_identities[@]} != 1 )) \
 fi
 grep -Fqx 'controlmaster false' <<< "${effective}"
 grep -Fqx 'controlpersist no' <<< "${effective}"
+grep -Fqx 'serveraliveinterval 60' <<< "${effective}"
+grep -Fqx 'serveralivecountmax 3' <<< "${effective}"
 
 live_port=$(( 40000 + BASHPID % 20000 ))
 while /usr/bin/ss -H -ltn "sport = :${live_port}" | grep -q .; do
@@ -314,7 +318,9 @@ printf '%s\n' \
   '  KbdInteractiveAuthentication yes' \
   '  GSSAPIAuthentication yes' \
   '  HostbasedAuthentication yes' \
-  '  ControlMaster yes' > "${weak_config}"
+  '  ControlMaster yes' \
+  '  ServerAliveInterval 0' \
+  '  ServerAliveCountMax 99' > "${weak_config}"
 ssh_transport_argv actual interactive alpha "${VIRTDEV_SSH_KEY}" 2222 \
   "${weak_config}"
 effective="$({ "${actual[@]}" -G dev@127.0.0.1; } 2>/dev/null)"
@@ -325,6 +331,8 @@ grep -Fqx 'hostkeyalgorithms ssh-ed25519' <<< "${effective}"
 grep -Fqx 'forwardagent no' <<< "${effective}"
 grep -Fqx 'gssapidelegatecredentials no' <<< "${effective}"
 grep -Fqx 'controlmaster false' <<< "${effective}"
+grep -Fqx 'serveraliveinterval 60' <<< "${effective}"
+grep -Fqx 'serveralivecountmax 3' <<< "${effective}"
 grep -Fqx 'hostname 127.0.0.1' <<< "${effective}"
 grep -Fqx 'addressfamily inet' <<< "${effective}"
 grep -Fqx 'canonicalizehostname false' <<< "${effective}"
