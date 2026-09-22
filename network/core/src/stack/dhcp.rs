@@ -8,6 +8,7 @@ use smoltcp::wire::{
     Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
 };
 
+use super::frame::LINK_MTU;
 use super::netstack::{GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
 
 const LEASE: u32 = 3600;
@@ -44,6 +45,9 @@ impl Server {
             return None;
         }
         let packet = Ipv4Packet::new_checked(eth.payload()).ok()?;
+        if packet.header_len() != 20 {
+            return None;
+        }
         let ip = Ipv4Repr::parse(&packet, &caps).ok()?;
         if ip.next_header != IpProtocol::Udp
             || ![Ipv4Address::UNSPECIFIED, GUEST_IP].contains(&ip.src_addr)
@@ -172,7 +176,7 @@ impl Server {
         if response != 6 {
             option(1, &[255, 255, 255, 0]);
             option(3, &GATEWAY_IP.octets());
-            option(26, &1500u16.to_be_bytes());
+            option(26, &(LINK_MTU as u16).to_be_bytes());
             if message != 8 {
                 option(51, &LEASE.to_be_bytes());
                 option(58, &(LEASE / 2).to_be_bytes());
@@ -273,6 +277,16 @@ mod tests {
         let udp = UdpPacket::new_checked(&frame[34..]).unwrap();
         assert!(ip.verify_checksum());
         assert!(udp.verify_checksum(&ip.src_addr().into(), &ip.dst_addr().into()));
+        assert_eq!(ip.src_addr(), GATEWAY_IP);
+        assert_eq!(udp.src_port(), 67);
+        assert_eq!(udp.dst_port(), 68);
+        let reply = udp.payload();
+        assert_eq!(&reply[..4], &[2, 1, 6, 0], "server must send BOOTREPLY");
+        assert_eq!(&reply[4..8], &[1, 2, 3, 4]);
+        assert_eq!(&reply[24..28], &[0; 4], "no relay");
+        assert_eq!(&reply[28..34], &MAC.0);
+        assert_eq!(&reply[236..240], &[99, 130, 83, 99]);
+        assert_eq!(option(reply, 54), Some(&GATEWAY_IP.octets()[..]));
         &frame[42..]
     }
 
@@ -311,7 +325,10 @@ mod tests {
         assert_eq!(&reply[16..20], &GUEST_IP.octets());
         assert_eq!(option(reply, 1), Some(&[255, 255, 255, 0][..]));
         assert_eq!(option(reply, 3), Some(&GATEWAY_IP.octets()[..]));
+        assert_eq!(option(reply, 26), Some(&1500u16.to_be_bytes()[..]));
         assert_eq!(option(reply, 51), Some(&LEASE.to_be_bytes()[..]));
+        assert_eq!(option(reply, 58), Some(&(LEASE / 2).to_be_bytes()[..]));
+        assert_eq!(option(reply, 59), Some(&(LEASE * 7 / 8).to_be_bytes()[..]));
         assert_eq!(option(reply, 61), Some(&[1, 2, 3][..]));
         let req = request(
             MAC,
@@ -367,6 +384,15 @@ mod tests {
             Ipv4Address::BROADCAST,
             DISCOVER,
         );
+        let mut with_ip_options = valid.clone();
+        with_ip_options.splice(34..34, [1; 4]);
+        let mut ip = Ipv4Packet::new_unchecked(&mut with_ip_options[14..]);
+        ip.set_header_len(24);
+        ip.set_total_len(ip.total_len() + 4);
+        ip.fill_checksum();
+        assert!(server
+            .reply(Instant::ZERO, &with_ip_options, &mut out)
+            .is_none());
         for len in 0..valid.len() {
             assert!(server
                 .reply(Instant::ZERO, &valid[..len], &mut out)
