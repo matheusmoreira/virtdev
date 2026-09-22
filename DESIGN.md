@@ -177,6 +177,7 @@ projects/<name>/
   qmp.sock       (QEMU QMP control socket, present while running)
   console.sock   (serial console socket, present while running)
   network.sock   (QEMU network transport socket, present while running)
+  qemu.state     (QEMU PID/start ticks bound to the supervisor identity)
 ```
 
 ### System Disk Mode
@@ -509,6 +510,9 @@ or stale records. Project start combines that proof with QMP running state
 before atomically publishing `port`. Maintenance checks it after each SSH boot.
 
 The supervisor remains systemd's main process and returns QEMU's exit status.
+`qemu.state` records QEMU's PID and kernel start ticks alongside the supervisor's
+PID and start ticks. `virtdev pid` validates both live identities against the
+unit's current main process before returning the QEMU child PID.
 Its children occupy the same unit. A backend death after readiness closes the
 sole Ethernet transport and leaves QEMU offline; status/list report
 `running-offline`. VM restart recreates all state. Startup failures are bounded
@@ -671,10 +675,12 @@ constants only, header comment format) are documented in
 SSH forwarding ports are assigned at virtual-machine start time and recorded
 in `projects/<name>/port`. The port file is written LAST, only after QEMU is
 confirmed running (the mandatory QMP `query-status` liveness probe; a host
-missing the declared `socat` or `jq` dependency refuses launch first) and,
-for a filtered launch, the machine is proven to sit under the frozen
-`virtdev.slice` — so
-`port file exists ⟹ the machine was confirmed running`, never a false green
+missing the declared `socat` or `jq` dependency refuses launch first) and the
+backend's `network.state` proves readiness with a matching live PID/start
+identity and SSH port. The backend reports readiness only after accepting
+QEMU's network stream. This applies in every zone; slice membership carries
+zone metadata, with no readiness authority. Thus
+`port file exists ⟹ QEMU and its backend were confirmed ready`, never a false green
 from a launch that failed after the unit went active. A foreground
 `virtdev-stop` removes the port file (and the per-project sockets) once the
 unit reaches a terminal state, and `virtdev-start`'s cleanup-on-failure trap
@@ -724,7 +730,7 @@ during a maintenance session.
 | `virtdev-console`  | Attach to the serial console via socat                       |
 | `virtdev-wait`     | Poll until SSH is accepting connections post-start            |
 | `virtdev-list`     | List all projects with port, status, and generation          |
-| `virtdev-status`   | Print `running`, `stopped`, `starting`, `stopping`, or `unknown` |
+| `virtdev-status`   | Print `running`, `running-offline`, `stopped`, `starting`, `stopping`, or `unknown` |
 | `virtdev-port`     | Print the SSH port of a running project VM                   |
 | `virtdev-pid`      | Print the QEMU process ID of a running project VM            |
 | `virtdev-path`     | Print the path to an existing, type-checked machine resource |
@@ -855,6 +861,7 @@ ${VIRTDEV_HOME}/
     guest-contract      copy of the sealed-base marker
   projects/maintenance/  transient maintenance virtual machine runtime directory (mode 0700)
     network.state        backend PID/start ticks, state and SSH port
+    qemu.state           QEMU and supervisor PID/start identities
     network.owner        supervisor identity before any child starts
     network.stopped      matching identity after both children are reaped
     port                 hardcoded port 2222
@@ -882,6 +889,10 @@ ${VIRTDEV_HOME}/
       qmp.sock          QEMU QMP control socket (present while running)
       console.sock      serial console socket (present while running)
       network.sock      QEMU network transport socket (present while running)
+      network.state     backend PID/start ticks, state and SSH port
+      network.owner     supervisor identity before any child starts
+      network.stopped   matching identity after both children are reaped
+      qemu.state        QEMU and supervisor PID/start identities
       manifest       optional; user-curated manifest for virtdev-backup
                         (falls back to
                         ${XDG_CONFIG_HOME:-~/.config}/virtdev/projects/<name>/manifest

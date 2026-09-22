@@ -237,12 +237,15 @@ Update the sealed base (system packages, dotfiles, etc.):
 ```bash
 virtdev maintain                  # copies base to staging, boots writable VM
 virtdev ssh maintenance           # connect from another terminal
-# ... perform maintenance inside the VM ...
+sudo pacman -Syu                  # update packages inside the maintenance VM
+# ... perform any other maintenance inside the VM ...
 sudo poweroff                     # triggers reseal prompt
 ```
 
-The maintenance virtual machine runs in zone `wan`, not `none` — resealing runs
-`pacman -Syu`, which needs the internet (the host and LAN stay blocked).
+The maintenance virtual machine defaults to zone `wan`, allowing internet
+access for package updates while blocking the host and LAN. Run
+`sudo pacman -Syu` yourself inside the guest, or include it in your provision
+hook; resealing does not update packages automatically.
 
 Optional hooks in `~/.config/virtdev/maintenance/`:
 
@@ -344,7 +347,7 @@ All commands are available as `virtdev <command>` (dispatcher) or
 
 | Command | Description |
 |---------|-------------|
-| `virtdev-status <machine>` | Print `running`, `stopped`, `starting`, `stopping`, or `unknown` |
+| `virtdev-status <machine>` | Print `running`, `running-offline`, `stopped`, `starting`, `stopping`, or `unknown` |
 | `virtdev-port <machine>` | Print SSH port of a running virtual machine |
 | `virtdev-pid <machine>` | Print QEMU process ID |
 | `virtdev-path <machine> [resource]` | Print an existing machine data/runtime resource path |
@@ -550,6 +553,9 @@ SSH port. If the backend dies or host routing changes, QEMU continues offline;
 recover. Invalid policy and exhausted pools deny traffic. Protocol limits and
 resource bounds are documented in [the backend guide](network/linux/README.md).
 
+Virtdev SSH connections use `ServerAliveInterval=60` and
+`ServerAliveCountMax=3`. These SSH keepalives keep healthy quiet sessions and
+long-running commands active across the backend's 300-second TCP idle timeout.
 
 VMs run as transient systemd user services (`virtdev-<project>.service`):
 
@@ -618,6 +624,7 @@ ${VIRTDEV_HOME}/                    (~/.local/share/virtdev)
     generation.detach.tmp           detached-marker publication temporary
     port, monitor.sock, qmp.sock, console.sock, network.sock  runtime (while running)
     network.state, network.owner, network.stopped  backend readiness and cleanup proof
+    qemu.state                      QEMU and supervisor PID/start identities
     manifest                     optional project-local manifest
   backups/<project>/<date>/<time>/
     project, manifest, generation   metadata

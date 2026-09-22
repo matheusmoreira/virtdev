@@ -2,7 +2,9 @@
 
 `network-linux` is the `no_std`, allocation-free host transport for the
 replacement backend. It uses `network` for the guest packet stack and
-`liblinux` for socket and epoll system calls. It has a freestanding executable
+`liblinux` for socket and epoll system calls. The local `io.rs` adapter calls
+`getsockname` and `sendmsg` through liblinux's raw syscall macro because the
+dependency has no wrappers for those calls. It has a freestanding executable
 and a bounded QEMU Unix stream reactor. `make install`
 installs it with the supervisor used by every VM launch path.
 
@@ -65,9 +67,11 @@ or shares a previous VM's flow state. The installed supervisor receives
 `listening` and `connected` over a
 private inherited `--ready-fd` pipe. It records PID/start ticks in `network.state`
 and verifies those before SSH-port publication. The supervisor is systemd's
-main process; QEMU and the backend remain in the same unit. Backend death keeps
-QEMU running offline. Host link/address/route changes also take the backend
-offline, conservatively revoking existing admissions; restart the VM to recover.
+main process; QEMU and the backend remain in the same unit. `qemu.state` binds
+QEMU's PID/start identity to the supervisor's, which `virtdev pid` verifies
+before returning the child PID. Backend death keeps QEMU running offline.
+Host link/address/route changes also take the backend offline, conservatively
+revoking existing admissions; restart the VM to recover.
 
 Binding never unlinks an existing path. After this process and its QEMU peer
 have exited, the owner of the private directory can remove it. The backend
@@ -91,12 +95,19 @@ interface, deadlines, backpressure and half-close handling. Replies require the
 complete accepted flow identity and grant no guest-initiated host permission.
 Diagnostic port output is separate from the inherited readiness pipe.
 
+Virtdev's shared SSH transport sets `ServerAliveInterval=60` and
+`ServerAliveCountMax=3` for interactive, batch and readiness-probe connections.
+The encrypted SSH keepalives forward application data, preserving healthy
+quiet sessions across the shared 300-second TCP idle timeout. Clients connecting
+directly to the forwarded port must supply their own keepalive policy.
+
 ## Echo and network errors
 
 External ICMP/ICMPv6 echo requests use Linux's unprivileged datagram ping sockets
 under the same zone admission. A fixed pool tracks eight pending sequences per
-flow for ten seconds. Replies preserve the guest identifier, sequence and
-payload; incoming host identifiers never become guest-visible flow identity.
+flow, each expiring ten seconds after its most recent accepted request. Replies
+preserve the guest identifier, sequence and payload; incoming host identifiers
+never become guest-visible flow identity.
 The host's `ping_group_range` controls availability. Echoes to the local gateway
 stay local. Fragmented external echo requests are currently unsupported.
 
@@ -161,6 +172,8 @@ currently rejected.
 `Reactor::drive` performs at most 64 work rounds before yielding to reread the
 clock. It retains a decoded frame while the proxy reports `Occupied`, and
 retains the proxy's outbound frame and write offset across short writes.
+A vectored `sendmsg` submits the remaining length prefix and payload together;
+the retained cursor counts accepted bytes across both parts.
 After `Idle`, wait on the reactor with the proxy's next deadline. Stack transmit
 timers and QEMU read interest are suppressed while output is blocked; host flow
 expiry still runs. EOF closes the whole per-VM session instead of reconnecting.
@@ -245,8 +258,9 @@ these steps:
    the pending outbound frame has been sent. No admission side effects occur
    on this retry path.
 3. Call `poll(now)` after ingestion, host readiness, a stack/flow deadline, or
-   releasing an outbound frame. It makes one nonblocking attempt per direction
-   per connected flow. Partial sends consume only accepted bytes. Receive
+   releasing an outbound frame. It makes at most one nonblocking attempt per
+   direction per connected flow, using cached host readiness to avoid polling
+   inactive sockets. Partial sends consume only accepted bytes. Receive
    capacity limits host reads, so guest TCP windows apply backpressure.
 4. Send `outbound()` with `PendingFrameWrite`. Retain the frame and cursor
    across partial writes and call `clear_outbound()` only after the complete
@@ -300,6 +314,11 @@ curl and pacman inside a disposable initramfs:
 unshare --user --map-root-user --net python3 -B network/tools/vm_smoke.py \
   --output /absolute/private/scratch --prefix /absolute/package-stage/usr
 ```
+
+Add `--ssh-idle-seconds 310` to verify that an authenticated command stays
+connected while quiet beyond the backend's 300-second TCP idle timeout, using
+the installed shared SSH transport. The option accepts 0–600 seconds and
+defaults to 0; the guest verification deadline grows with the requested wait.
 
 Use a memory-limited scope (384 MiB, no swap); the guest uses 224 MiB and one
 vCPU. The fixture requires matching installed kernel/virtio modules, KVM, C
