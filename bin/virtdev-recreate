@@ -563,14 +563,14 @@ MESSAGE
 fi
 
 # Re-validate the resolved zone immediately before the IRREVERSIBLE destroy. An
-# explicit --zone was checked at parse time and a captured zone at capture time, but a
-# concurrent config edit could have removed a custom zone since — re-check here so
+# explicit --zone was checked at parse time; a captured zone retains its launch
+# identity independently of current configuration. Check availability here so
 # a vanished zone fails BEFORE the disks are wiped, not at the start step after destroy
 # (which would leave a fresh machine that cannot launch into its zone).
 # The compatibility --unfiltered flag instead selects the built-in full zone.
 if (( ! flags[unfiltered] )) && [[ -n "${zone}" ]] && ! network_zone_valid "${zone}"; then
   error "${recreate_result_zone_removed}" <<MESSAGE
-zone '${zone}' is no longer active (removed since this recreate began).
+zone '${zone}' is unavailable (missing or invalid configuration).
 ${project} is backed up and stopped but NOT destroyed — nothing is lost.
 Restore the zone file (or pass --zone), then rerun:
     $(recreate_resume --no-backup)

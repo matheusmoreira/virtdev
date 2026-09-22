@@ -44,3 +44,22 @@ rm "${zone_file}"
 ln -s "${config}" "${zone_file}"
 if network_zone_command argv dev 2>/dev/null; then exit 1; fi
 printf 'ok - rootless zone grammar, complete records, default denial and bounded host holes\n'
+
+# A running unit keeps its launch identity even when its definition is absent,
+# symlinked or invalid; resolving a new launch remains strict.
+printf 'full\n' > "${config}"
+for definition in missing invalid; do
+  rm -f -- "${zone_file}"
+  [[ "${definition}" != invalid ]] || printf 'base invalid\n' > "${zone_file}"
+  for slice in virtdevnet-dev.slice virtdev-dev.slice; do
+    [[ "$(network_zone_of_slice "${slice}")" == dev ]]
+    [[ "$(network_zone_to_restore "${slice}")" == dev ]]
+  done
+  [[ "$(network_zone_default demo)" == full ]]
+  if network_zone_valid dev; then exit 1; fi
+done
+for slice in app.slice virtdevnet-.slice virtdevnet-bad.name.slice virtdevnet-dev.slice.extra; do
+  [[ "$(network_zone_of_slice "${slice}")" == none ]]
+  [[ -z "$(network_zone_to_restore "${slice}")" ]]
+done
+printf 'ok - recorded launch zone survives mutable configuration without selecting a default\n'

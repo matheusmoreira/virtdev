@@ -170,7 +170,9 @@ network_slice_for() {
 network_zone_from_slice() {
   local -r slice="${1:-}"
   local zone="${slice#virtdevnet-}"; zone="${zone#virtdev-}"; zone="${zone%.slice}"
-  [[ -n "${slice}" && ( "${slice}" == "virtdevnet-${zone}.slice" || "${slice}" == "virtdev-${zone}.slice" ) ]] && network_zone_valid "${zone}" \
+  # A slice records a past launch. Current configuration can change or disappear
+  # without changing that identity; only a future launch validates its policy.
+  [[ -n "${slice}" && ( "${slice}" == "virtdevnet-${zone}.slice" || "${slice}" == "virtdev-${zone}.slice" ) ]] && network_zone_name_valid "${zone}" \
     || return 1
   printf '%s\n' "${zone}"
 }

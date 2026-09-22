@@ -38,8 +38,10 @@ run_recreate() {
   local -r active_state="${1}" failure="${2}" output="${3}"
   shift 3
   local -r target="${RECREATE_PROJECT:-probe}"
-  local -a options=(--unfiltered --yes)
+  local -a options=(--yes)
   local status=0
+
+  [[ "${RECREATE_FILTERED:-0}" == 1 ]] || options+=(--unfiltered)
 
   if [[ "${RECREATE_WITH_PROVISION:-0}" != 1 ]]; then
     options+=(--no-provision)
@@ -110,6 +112,25 @@ if (( status != 22 )) \
   cat "${captured_zone_output}" >&2
   exit 1
 fi
+
+for definition in missing invalid; do
+  prepare_project
+  printf 'original disk\n' > "${project_directory}/system.qcow2"
+  mkdir -p "${test_tmp}/config/virtdev/projects/probe" "${test_tmp}/config/virtdev/zones"
+  printf 'full\n' > "${test_tmp}/config/virtdev/projects/probe/zone"
+  [[ "${definition}" != invalid ]] \
+    || printf 'base invalid\n' > "${test_tmp}/config/virtdev/zones/dev"
+  output="${test_tmp}/unavailable-zone-${definition}.output"
+  status="$(RECREATE_FILTERED=1 RECREATE_SYSTEMCTL_SLICE=virtdevnet-dev.slice \
+    run_recreate active none "${output}" --no-backup --no-restore)"
+  if (( status != 28 )) || [[ "$(< "${project_directory}/system.qcow2")" != 'original disk' ]] \
+      || ! grep -Fq "zone 'dev' is unavailable" "${output}"; then
+    printf 'recreate discarded an unavailable captured zone (status %d)\n' "${status}" >&2
+    cat "${output}" >&2
+    exit 1
+  fi
+done
+rm -f -- "${test_tmp}/config/virtdev/zones/dev"
 
 leading_project='-probe'
 leading_directory="${virtdev_home}/projects/${leading_project}"
