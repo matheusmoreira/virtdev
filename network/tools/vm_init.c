@@ -18,6 +18,10 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#ifndef SSH_VERIFICATION_TIMEOUT_SECONDS
+#define SSH_VERIFICATION_TIMEOUT_SECONDS 15
+#endif
+
 static _Noreturn void stop(int status) {
     printf("VIRTDEV_SMOKE_%s\n", status ? "FAILED" : "PASSED");
     sync();
@@ -341,7 +345,7 @@ int main(void) {
     command("/usr/bin/pacman",pacman_argv);
     if(access("/usr/share/virtdev-network-smoke/result",R_OK)) stop(1);
     puts("IPv6-only DNS, IPv6 package download, package installation verified");
-    for(int wait=0;wait<15 && access("/ssh-ok",F_OK);++wait) sleep(1);
+    for(int wait=0;wait<SSH_VERIFICATION_TIMEOUT_SECONDS && access("/ssh-ok",F_OK);++wait) sleep(1);
     if(access("/ssh-ok",F_OK)) { puts("SSH verification missing"); stop(1); }
     puts("Real SSH command verified");
     stop(0);

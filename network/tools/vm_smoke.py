@@ -17,8 +17,13 @@ import time
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, required=True, help='private scratch directory outside the source tree')
 parser.add_argument('--prefix', type=Path, help='installed virtdev prefix to test (for example DESTDIR/usr)')
+parser.add_argument('--ssh-idle-seconds', type=int, default=0,
+                    help='hold an authenticated SSH command quiet for 0–600 seconds')
 args = parser.parse_args()
 source = Path(__file__).resolve().parents[2]
+prefix = args.prefix or source
+if not 0 <= args.ssh_idle_seconds <= 600:
+    parser.error('--ssh-idle-seconds must be between 0 and 600')
 if os.geteuid() != 0 or Path('/proc/self/uid_map').read_text().split()[1] == '0':
     parser.error('requires an unprivileged user/network namespace: unshare --user --map-root-user --net')
 args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -37,9 +42,23 @@ for setup_args in (
 ):
     subprocess.run(['ip', *setup_args], check=True)
 Path('/proc/sys/net/ipv4/ping_group_range').write_text('0 0\n')
-subprocess.run(['cc', '-Os', '-static', '-s', '-Wall', '-Wextra', '-o', str(here/'init'), str(Path(__file__).with_name('vm_init.c'))], check=True)
-for name in ('host-key', 'client-key'):
-    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(run/name)], check=True)
+subprocess.run(['cc', '-Os', '-static', '-s', '-Wall', '-Wextra',
+                f'-DSSH_VERIFICATION_TIMEOUT_SECONDS={args.ssh_idle_seconds + 30}',
+                '-o', str(here/'init'), str(Path(__file__).with_name('vm_init.c'))], check=True)
+subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(run/'client-key')], check=True)
+project = run/'store/projects/smoke'
+project.mkdir(parents=True, mode=0o700)
+(project/'guest-contract').write_text('ssh-host-identity=1\n')
+
+def ssh_policy(script, *values):
+    # Use the installed shared builder, including its pinned identity and
+    # keepalive policy, rather than duplicating selected SSH flags here.
+    return subprocess.check_output(
+        ['bash', '-euc', 'source "$1/lib/virtdev/import"; shift; import ssh; ' + script,
+         'vm-smoke', str(prefix), *values],
+        env={**os.environ, 'VIRTDEV_HOME': str(run/'store')})
+
+host_key = Path(os.fsdecode(ssh_policy('ssh_host_identity_ensure smoke; ssh_host_identity_key smoke')))
 
 # An inert real pacman package: one marker file, no scripts or dependencies.
 package = io.BytesIO()
@@ -135,7 +154,7 @@ entry('target', f'192.0.2.1 {port}\n'.encode())
 for line in subprocess.check_output(['modprobe', '--show-depends', 'virtio_net'], text=True).splitlines():
     if line.startswith('insmod '):
         path=Path(line.split()[1]); entry(path.name.removesuffix('.zst'), subprocess.check_output(['zstd','-dc',str(path)]))
-for path in ('/usr/bin/sshd', '/usr/lib/ssh/sshd-auth', '/usr/lib/ssh/sshd-session', '/usr/bin/bash', '/usr/bin/curl', '/usr/bin/pacman'):
+for path in ('/usr/bin/sshd', '/usr/lib/ssh/sshd-auth', '/usr/lib/ssh/sshd-session', '/usr/bin/bash', '/usr/bin/sleep', '/usr/bin/curl', '/usr/bin/pacman'):
     executable(path)
 executable('/usr/bin/bash', 'bin/sh')
 entry('etc/passwd', b'root:x:0:0:root:/root:/bin/sh\nsshd:x:74:74:sshd:/var/empty:/bin/sh\nnobody:x:65534:65534:nobody:/var/empty:/bin/sh\n')
@@ -144,7 +163,7 @@ entry('etc/shadow', b'root:x:20000:0:99999:7:::\n', stat.S_IFREG | 0o600)
 entry('etc/nsswitch.conf', b'passwd: files\ngroup: files\nshadow: files\nhosts: dns\n')
 entry('etc/resolv.conf', b'nameserver 2001:db8::1\noptions timeout:2 attempts:2\n')
 entry('etc/sshd_config', b'Port 22\nHostKey /etc/ssh_host_ed25519_key\nUsePAM no\nPasswordAuthentication no\nPermitRootLogin prohibit-password\nAuthorizedKeysFile /root/.ssh/authorized_keys\nPidFile /run/sshd.pid\nLogLevel VERBOSE\n')
-entry('etc/ssh_host_ed25519_key', (run/'host-key').read_bytes(), stat.S_IFREG | 0o600)
+entry('etc/ssh_host_ed25519_key', host_key.read_bytes(), stat.S_IFREG | 0o600)
 entry('root/.ssh/authorized_keys', (run/'client-key.pub').read_bytes(), stat.S_IFREG | 0o600)
 entry('etc/pacman.conf', b'[options]\nArchitecture = auto\nSigLevel = Never\nLocalFileSigLevel = Never\n')
 entry('TRAILER!!!')
@@ -161,7 +180,6 @@ try:
     monitor_path=run/'inspect.sock'; monitor=spawn(['python3','-B',str(source/'network/tools/inspect_packets.py'), '--socket',str(monitor_path),'--pcap',str(run/'capture.pcap')], 'inspection.log'); ready(monitor_path,monitor)
     network_path=run/'network.sock'
     reserve=socket.socket(); reserve.bind(('127.0.0.1',0)); ssh_port=reserve.getsockname()[1]; reserve.close()
-    prefix=args.prefix or source
     supervisor=[str(prefix/'libexec/virtdev/virtdev-netexec'),'--runtime-dir',str(run),'--zone','full','--forward',str(ssh_port),'--inspect',str(monitor_path),'--']
     device='virtio-net-pci,netdev=net0,host_mtu=1500'
     for feature in ('csum','gso','host_tso4','host_tso6','host_ecn','host_ufo','host_uso','host_tunnel','host_tunnel_csum','guest_csum','guest_tso4','guest_tso6','guest_ecn','guest_ufo','guest_uso4','guest_uso6','guest_tunnel','guest_tunnel_csum','ctrl_guest_offloads'): device+=f',{feature}=off'
@@ -170,15 +188,21 @@ try:
         peer.settimeout(15); data=bytearray()
         while block:=peer.recv(4096): data.extend(block); assert len(data)<=65536
         assert data==bytes(n%251 for n in range(65536)); peer.sendall(bytes(b^0x5a for b in data)); peer.shutdown(socket.SHUT_WR)
-    ssh = ['ssh','-F','/dev/null','-o','BatchMode=yes','-o','StrictHostKeyChecking=yes','-o',f'UserKnownHostsFile={run/"known_hosts"}','-o','ConnectTimeout=3','-i',str(run/'client-key'),'-p',str(ssh_port),'root@127.0.0.1','printf ssh-verified > /ssh-ok']
-    public=(run/'host-key.pub').read_text().split(); (run/'known_hosts').write_text(f'[127.0.0.1]:{ssh_port} {public[0]} {public[1]}\n')
-    subprocess.run(ssh,check=True,timeout=15)
+    transport = ssh_policy('declare -a transport=(); '
+                           'ssh_transport_argv transport batch smoke "$1" "$2" /dev/null; '
+                           'printf "%s\\0" "${transport[@]}"', str(run/'client-key'), str(ssh_port))
+    ssh = [os.fsdecode(part) for part in transport.removesuffix(b'\0').split(b'\0')]
+    command = f'sleep {args.ssh_idle_seconds}; printf ssh-verified > /ssh-ok'
+    started = time.monotonic()
+    subprocess.run([*ssh, '-o', 'ConnectTimeout=3', 'root@127.0.0.1', command],
+                   check=True, timeout=args.ssh_idle_seconds + 15)
+    assert time.monotonic() - started >= args.ssh_idle_seconds
     assert qemu.wait(timeout=30)==0; assert (run/'network.stopped').read_bytes() == (run/'network.owner').read_bytes()
     monitor.send_signal(2); assert monitor.wait(timeout=3)==0
     assert b'VIRTDEV_SMOKE_PASSED' in (run/'guest.log').read_bytes()
     assert not errors, errors
     assert all(counters.values()), counters
-    print('PASS: DHCP, SLAAC, real SSH, dual-stack ping/refusal/MTU errors, 65536 TCP bytes, 8192 fragmented UDP bytes, IPv6-only DNS with TCP fallback, IPv6 HTTP package download and pacman install', counters, 'logs:',run)
+    print('PASS: DHCP, SLAAC, real SSH, dual-stack ping/refusal/MTU errors, 65536 TCP bytes, 8192 fragmented UDP bytes, IPv6-only DNS with TCP fallback, IPv6 HTTP package download and pacman install', counters, 'SSH quiet seconds:', args.ssh_idle_seconds, 'logs:',run)
 finally:
     stopped.set()
     for child in reversed(processes):
