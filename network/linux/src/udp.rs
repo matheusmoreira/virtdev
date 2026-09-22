@@ -1,7 +1,8 @@
 //! Fixed UDP peer pool, one fragment assembly and one retained reply per VM.
-use crate::io::{Errno, FileDescriptor, Poller, UdpSocket};
+use crate::io::{Errno, Event, FileDescriptor, Poller, UdpSocket};
 use linux::definitions::EPOLLIN;
 use network::stack::error::{Failure, UdpError};
+use network::stack::frame::MAX_FRAME_LEN;
 use network::stack::{
     FlowKey,
     datagram::{self, Assembly, Output},
@@ -18,6 +19,7 @@ struct Flow {
     socket: UdpSocket,
     deadline: Instant,
     watched: bool,
+    readable: bool,
     quote: [u8; 8],
 }
 
@@ -126,6 +128,7 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
                 socket,
                 deadline: now + Duration::from_secs(60),
                 watched: false,
+                readable: false,
                 quote: data[..8].try_into().unwrap(),
             });
             index
@@ -164,6 +167,27 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
                 *flow = None;
             }
         }
+        // Readiness survives output backpressure and round-robin deferral. Only
+        // EAGAIN consumes it; idle peers never need speculative receive calls.
+        let mut events = [const { Event { events: 0, data: 0 } }; FLOWS];
+        let count = if self
+            .flows
+            .iter()
+            .any(|f| f.as_ref().is_some_and(|f| f.watched))
+        {
+            match self.poller.wait(&mut events, 0) {
+                Ok(count) => count,
+                Err(Errno::EINTR) => 0,
+                Err(error) => return Err(error),
+            }
+        } else {
+            0
+        };
+        for event in &events[..count] {
+            if let Some(flow) = &mut self.flows[event.data as usize] {
+                flow.readable = true;
+            }
+        }
         if stack.outbound().is_none() && !self.output.pending() {
             for _ in 0..FLOWS {
                 let index = self.cursor;
@@ -171,6 +195,9 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
                 let Some(flow) = &mut self.flows[index] else {
                     continue;
                 };
+                if !flow.readable {
+                    continue;
+                }
                 match flow.socket.receive(&mut self.output.data[8..]) {
                     Ok(len) => {
                         if self.output.start(flow.key, flow.mac, len).is_ok() {
@@ -179,7 +206,8 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
                         }
                         self.dropped = self.dropped.saturating_add(1);
                     }
-                    Err(Errno::EAGAIN | Errno::EINTR) => {}
+                    Err(Errno::EAGAIN) => flow.readable = false,
+                    Err(Errno::EINTR) => {}
                     Err(error) => {
                         if let Some(failure) = failure(error, &flow.socket, flow.key.dst_addr) {
                             self.error = Some(UdpError {
@@ -197,7 +225,7 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
         }
         if stack.outbound().is_none() {
             if let Some(error) = self.error.take() {
-                let mut frame = [0; 1514];
+                let mut frame = [0; MAX_FRAME_LEN];
                 let len = error.emit(&mut frame);
                 stack
                     .queue_outbound(&frame[..len])
@@ -205,7 +233,7 @@ impl<const FLOWS: usize> UdpProxy<FLOWS> {
             }
         }
         if stack.outbound().is_none() {
-            let mut frame = [0; 1514];
+            let mut frame = [0; MAX_FRAME_LEN];
             if let Some(len) = self.output.emit(&mut frame) {
                 stack
                     .queue_outbound(&frame[..len])

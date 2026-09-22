@@ -491,6 +491,36 @@ fn same_destination_flows_forward_to_independent_host_connections() {
     assert_eq!(outer.wait(&mut events, 0), Ok(0));
     peers[0].write_all(b"wake").unwrap();
     assert_eq!(outer.wait(&mut events, 1000), Ok(1));
+    let mut wake = Vec::new();
+    until(|now| {
+        guest.step(&mut proxy, now, &mut |_| panic!("existing admission"));
+        for index in 0..2 {
+            if guest.socket(index).can_recv() {
+                let mut bytes = [0; 4];
+                let n = guest.socket(index).recv_slice(&mut bytes).unwrap();
+                wake.extend_from_slice(&bytes[..n]);
+            }
+        }
+        wake.len() == 4
+    });
+    assert_eq!(wake, b"wake");
+    // New guest data on an idle host socket must progress even without a
+    // preceding EPOLLOUT event; the idle interest set only watched reads.
+    assert_eq!(guest.socket(1).send_slice(b"next"), Ok(4));
+    let mut next = Vec::new();
+    until(|now| {
+        guest.step(&mut proxy, now, &mut |_| panic!("existing admission"));
+        for peer in &mut peers {
+            let mut bytes = [0; 4];
+            match peer.read(&mut bytes) {
+                Ok(n) => next.extend_from_slice(&bytes[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                result => panic!("unexpected host read: {result:?}"),
+            }
+        }
+        next.len() == 4
+    });
+    assert_eq!(next, b"next");
 }
 
 #[test]

@@ -341,3 +341,99 @@ fn guest_fragmentation_permission_survives_parsing() {
         }
     }
 }
+
+#[test]
+fn ready_udp_peers_resume_fairly_after_output_backpressure_and_expire() {
+    use network_linux::io::{Event, Poller};
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut proxy = UdpProxy::<3>::new().unwrap();
+    let mut stack = NetStack::new(Instant::ZERO);
+    let base = key(false, host.local_addr().unwrap().port());
+    let mut peers = Vec::new();
+    for source in 0..3 {
+        let key = FlowKey {
+            src_port: base.src_port + source,
+            ..base
+        };
+        assert_eq!(
+            proxy.ingest(Instant::ZERO, &frames(key, b"admit")[0], |_| true),
+            Some(IngestOutcome::Queued)
+        );
+        let (_, peer) = host.recv_from(&mut [0; 16]).unwrap();
+        peers.push(peer);
+    }
+    proxy.poll(Instant::ZERO, &mut stack).unwrap();
+    let outer = Poller::new().unwrap();
+    outer
+        .add(proxy.descriptor(), 1, linux::definitions::EPOLLIN)
+        .unwrap();
+    let mut events = [Event { events: 0, data: 0 }];
+    assert_eq!(outer.wait(&mut events, 0), Ok(0));
+    // Both ready peers have multiple datagrams. The third remains entirely idle.
+    for _ in 0..2 {
+        host.send_to(b"first", peers[0]).unwrap();
+        host.send_to(b"second", peers[1]).unwrap();
+    }
+    assert_eq!(outer.wait(&mut events, 1000), Ok(1));
+    let mut received = Vec::new();
+    for _ in 0..4 {
+        for _ in 0..3 {
+            proxy.poll(Instant::ZERO, &mut stack).unwrap();
+            if stack.outbound().is_some() {
+                break;
+            }
+        }
+        let frame = stack.outbound().unwrap().to_vec();
+        received.push(response_part(&frame).data[8..].to_vec());
+        // Keep one complete output frame blocked. Readiness must not spin or
+        // overwrite it, yet cached readiness must survive the disabled watches.
+        proxy.poll(Instant::ZERO, &mut stack).unwrap();
+        assert_eq!(stack.outbound().unwrap(), frame);
+        assert_eq!(outer.wait(&mut events, 0), Ok(0));
+        stack.clear_outbound();
+    }
+    assert_eq!(
+        received,
+        [
+            b"first".to_vec(),
+            b"second".to_vec(),
+            b"first".to_vec(),
+            b"second".to_vec()
+        ]
+    );
+    proxy.poll(Instant::ZERO, &mut stack).unwrap();
+    assert!(stack.outbound().is_none());
+    assert_eq!(outer.wait(&mut events, 0), Ok(0));
+    // A newly queued reply wakes again after EAGAIN consumed cached readiness.
+    host.send_to(b"wake", peers[1]).unwrap();
+    assert_eq!(outer.wait(&mut events, 1000), Ok(1));
+    proxy.poll(Instant::ZERO, &mut stack).unwrap();
+    assert_eq!(&response_part(stack.outbound().unwrap()).data[8..], b"wake");
+    let blocked = stack.outbound().unwrap().to_vec();
+    proxy.poll(Instant::from_secs(61), &mut stack).unwrap();
+    assert!(
+        proxy.is_empty(),
+        "expiry continues during output backpressure"
+    );
+    assert_eq!(stack.outbound().unwrap(), blocked);
+    stack.clear_outbound();
+    let replacement = FlowKey {
+        src_port: base.src_port + 10,
+        ..base
+    };
+    assert_eq!(
+        proxy.ingest(
+            Instant::from_secs(61),
+            &frames(replacement, b"new")[0],
+            |_| true
+        ),
+        Some(IngestOutcome::Queued)
+    );
+    host.recv_from(&mut [0; 16]).unwrap();
+    proxy.poll(Instant::from_secs(61), &mut stack).unwrap();
+    assert!(
+        stack.outbound().is_none(),
+        "slot reuse has no old readiness or data"
+    );
+}

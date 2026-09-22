@@ -131,8 +131,7 @@ impl Reactor {
                     .apply_write(WriteEvent::Written(self.written))
                     .map_err(|_| Error::InvalidState)?;
                 let (prefix, payload) = pending.parts();
-                let bytes = if prefix.is_empty() { payload } else { prefix };
-                match self.stream.send(bytes) {
+                match self.stream.send_parts(prefix, payload) {
                     Ok(0) => return Err(Errno::EPIPE.into()),
                     Ok(n) => {
                         pending

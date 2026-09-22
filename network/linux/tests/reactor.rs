@@ -1,4 +1,4 @@
-use network::stack::frame::{Decoded, MAX_FRAME_LEN, decode};
+use network::stack::frame::{Decoded, MAX_FRAME_LEN, PendingFrameWrite, WriteEvent, decode};
 use network::stack::netstack::IngestOutcome;
 use network_linux::io::{Errno, UnixListener, UnixStream, monotonic_now};
 use network_linux::monitor::{MAX_RECORD_LEN, Monitor};
@@ -251,6 +251,18 @@ fn blocked_output_retains_input_and_wakes_only_when_capacity_returns() {
         Ok(State::Idle)
     );
     let observations = seen.0.len();
+    assert!(
+        seen.0
+            .iter()
+            .filter(|(event, _)| *event == Observation::Egress)
+            .count()
+            < seen
+                .0
+                .iter()
+                .filter(|(event, _)| matches!(event, Observation::Ingress(_)))
+                .count(),
+        "blocked frame must not be observed as sent"
+    );
     let start = std::time::Instant::now();
     reactor
         .wait(Instant::ZERO, proxy.poll_at(Instant::ZERO), 30)
@@ -372,4 +384,60 @@ fn inspection_reports_frames_outcomes_and_capture_loss_without_blocking() {
     assert_eq!(counters.invalid_frames, 1);
     assert_eq!(counters.ingress_bytes, frame.len() as u64);
     assert_eq!(counters.egress_frames, 1002);
+}
+
+#[test]
+fn vectored_frame_send_resumes_every_prefix_and_payload_offset() {
+    let (_directory, mut stream, mut peer) = pair();
+    let payload: Vec<u8> = (0..32).collect();
+    for frame in [&[][..], &payload[..]] {
+        let expected = wire(frame);
+        for offset in 0..expected.len() {
+            if offset != 0 {
+                assert_eq!(stream.send(&expected[..offset]), Ok(offset));
+            }
+            let mut pending = PendingFrameWrite::new(frame).unwrap();
+            pending.apply_write(WriteEvent::Written(offset)).unwrap();
+            let (prefix, payload) = pending.parts();
+            let sent = stream.send_parts(prefix, payload).unwrap();
+            assert_eq!(sent, expected.len() - offset);
+            pending.apply_write(WriteEvent::Written(sent)).unwrap();
+            assert!(pending.is_complete());
+            let mut received = vec![0; expected.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, expected);
+        }
+    }
+}
+
+#[test]
+fn vectored_send_reports_short_writes_eagain_and_closed_peers() {
+    let (_directory, mut stream, mut peer) = pair();
+    let size = 4096i32;
+    // SAFETY: readable initialized Linux SO_SNDBUF value for an owned socket.
+    unsafe {
+        linux::system_calls::setsockopt(
+            stream.descriptor(),
+            linux::definitions::SOL_SOCKET,
+            7,
+            std::ptr::from_ref(&size).cast(),
+            4,
+        )
+        .unwrap();
+    }
+    // Large slices force real short writes on either side of a vector boundary.
+    // Framed writes use the same cursor, covered at every offset above.
+    for prefix_len in [4, 65536] {
+        let expected: Vec<u8> = (0..131072).map(|n| (n % 251) as u8).collect();
+        let sent = stream
+            .send_parts(&expected[..prefix_len], &expected[prefix_len..])
+            .unwrap();
+        assert!(sent > 0 && sent < expected.len());
+        assert_eq!(stream.send_parts(&[1], &[2]), Err(Errno::EAGAIN));
+        let mut received = vec![0; sent];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received, expected[..sent]);
+    }
+    drop(peer);
+    assert_eq!(stream.send_parts(&[1], &[2]), Err(Errno::EPIPE));
 }

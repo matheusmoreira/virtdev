@@ -411,6 +411,73 @@ impl UnixStream {
         self.0.send(bytes)
     }
 
+    /// Send the remaining frame prefix and payload in one nonblocking call.
+    /// The result counts bytes across both slices; errors consume neither.
+    pub fn send_parts(&mut self, prefix: &[u8], payload: &[u8]) -> Result<usize, Errno> {
+        // Linux 64-bit UAPI iovec and user_msghdr, shared by x86_64/aarch64.
+        // liblinux has no sendmsg wrapper. Explicit padding keeps every byte
+        // initialized, including padding copied by the kernel.
+        #[repr(C)]
+        struct IoVector {
+            base: *const u8,
+            len: usize,
+        }
+        #[repr(C)]
+        struct Message {
+            name: *const u8,
+            name_len: u32,
+            name_padding: u32,
+            vectors: *const IoVector,
+            vectors_len: usize,
+            control: *const u8,
+            control_len: usize,
+            flags: i32,
+            flags_padding: u32,
+        }
+        const {
+            assert!(size_of::<IoVector>() == 16);
+            assert!(size_of::<Message>() == 56);
+            assert!(core::mem::offset_of!(Message, vectors) == 16);
+            assert!(core::mem::offset_of!(Message, flags) == 48);
+        }
+        let vectors = [
+            IoVector {
+                base: prefix.as_ptr(),
+                len: prefix.len(),
+            },
+            IoVector {
+                base: payload.as_ptr(),
+                len: payload.len(),
+            },
+        ];
+        let message = Message {
+            name: ptr::null(),
+            name_len: 0,
+            name_padding: 0,
+            vectors: vectors.as_ptr(),
+            vectors_len: vectors.len(),
+            control: ptr::null(),
+            control_len: 0,
+            flags: 0,
+            flags_padding: 0,
+        };
+        #[cfg(target_arch = "x86_64")]
+        const SENDMSG: usize = 46;
+        #[cfg(target_arch = "aarch64")]
+        const SENDMSG: usize = 211;
+        // SAFETY: message and vectors match the Linux UAPI above, with no
+        // destination or ancillary data. Both borrowed slices remain readable
+        // for their lengths throughout this synchronous call. The fd is owned.
+        unsafe {
+            Errno::from_system_call(linux::system_call!(
+                SENDMSG,
+                self.descriptor() as usize,
+                ptr::from_ref(&message) as usize,
+                (MSG_DONTWAIT | MSG_NOSIGNAL) as usize
+            ))
+        }
+    }
+
     pub fn receive(&mut self, bytes: &mut [u8]) -> Result<usize, Errno> {
         self.0.receive(bytes)
     }

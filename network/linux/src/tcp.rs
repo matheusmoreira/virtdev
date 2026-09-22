@@ -55,6 +55,8 @@ struct Flow {
     host: TcpSocket,
     deadline: Instant,
     interest: u32,
+    readable: bool,
+    writable: bool,
     bound: bool,
     established: bool,
     read_eof: bool,
@@ -242,6 +244,8 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
                 host,
                 deadline: now + self.timeouts.connect,
                 interest,
+                readable: false,
+                writable: true,
                 bound: false,
                 established: false,
                 read_eof: false,
@@ -333,6 +337,8 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             }
             let slot = &mut self.slots[event.data as usize];
             if let Some(flow) = &mut slot.flow {
+                flow.readable |= event.events & (EPOLLIN | EPOLLERR | EPOLLHUP) != 0;
+                flow.writable |= event.events & (EPOLLOUT | EPOLLERR | EPOLLHUP) != 0;
                 if !flow.host.is_connected() && event.events & (EPOLLOUT | EPOLLERR | EPOLLHUP) != 0
                 {
                     match flow.host.finish_connect() {
@@ -416,6 +422,8 @@ impl<'a, const FLOWS: usize> TcpProxy<'a, FLOWS> {
             host,
             deadline: now + self.timeouts.connect,
             interest: 0,
+            readable: false,
+            writable: true,
             bound: true,
             established: false,
             read_eof: false,
@@ -471,7 +479,9 @@ impl Flow {
             self.deadline = now + idle;
         }
 
-        if !self.write_closed && guest.can_recv() {
+        // A new guest payload gets one optimistic send. After EAGAIN, only
+        // host writability permits retry; success retains the readiness hint.
+        if !self.write_closed && self.writable && guest.can_recv() {
             let sent = guest
                 .recv(|bytes| {
                     let result = self.host.send(bytes);
@@ -479,7 +489,8 @@ impl Flow {
                 })
                 .expect("established connection with readable bytes");
             match sent {
-                Ok(0) | Err(Errno::EAGAIN | Errno::EINTR) => {}
+                Ok(0) | Err(Errno::EAGAIN) => self.writable = false,
+                Err(Errno::EINTR) => {}
                 Ok(_) => self.deadline = now + idle,
                 Err(error) => return Err(error),
             }
@@ -495,7 +506,9 @@ impl Flow {
             }
         }
 
-        if !self.read_eof && guest.can_send() {
+        // Keep readable state while guest capacity is exhausted, so its next
+        // ACK/window update resumes buffered host data without losing a wakeup.
+        if !self.read_eof && self.readable && guest.can_send() {
             let received = guest
                 .send(|bytes| {
                     let result = self.host.receive(bytes);
@@ -509,7 +522,8 @@ impl Flow {
                     self.deadline = now + idle;
                 }
                 Ok(_) => self.deadline = now + idle,
-                Err(Errno::EAGAIN | Errno::EINTR) => {}
+                Err(Errno::EAGAIN) => self.readable = false,
+                Err(Errno::EINTR) => {}
                 Err(error) => return Err(error),
             }
         }
