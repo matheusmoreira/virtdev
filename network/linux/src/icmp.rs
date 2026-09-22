@@ -197,6 +197,21 @@ impl<const FLOWS: usize> PingProxy<FLOWS> {
             src_port: ident,
             dst_port: 0,
         };
+        // A mapped IPv6 guest destination uses an IPv4 host ping socket. ICMP
+        // types/checksums belong to that host family, while the flow retains
+        // the original guest addresses for the reply.
+        let mut translated = [0; IPV6_PAYLOAD_LEN];
+        let request = if matches!(dst, IpAddress::Ipv6(ip) if ip.to_ipv4_mapped().is_some()) {
+            let Some(request) = translated.get_mut(..data.len()) else {
+                return Some(IngestOutcome::DroppedInvalidDestination);
+            };
+            request.copy_from_slice(data);
+            request[0] = 8;
+            Icmpv4Packet::new_unchecked(&mut *request).fill_checksum();
+            &*request
+        } else {
+            data
+        };
         self.expire(now);
         let index = if let Some(index) = self
             .flows
@@ -231,7 +246,7 @@ impl<const FLOWS: usize> PingProxy<FLOWS> {
         let Some(pending) = pending else {
             return Some(IngestOutcome::Denied(key));
         };
-        if flow.socket.send(data).is_err() {
+        if flow.socket.send(request).is_err() {
             return Some(IngestOutcome::Denied(key));
         }
         flow.sequences.sent(pending, seq, now);
@@ -269,7 +284,11 @@ impl<const FLOWS: usize> PingProxy<FLOWS> {
                     Ok(len) if len >= 8 => {
                         let seq = u16::from_be_bytes([payload[6], payload[7]]);
                         let ipv4 = matches!(flow.key.src_addr, IpAddress::Ipv4(_));
-                        if payload[0] != if ipv4 { 0 } else { 129 }
+                        let host_ipv4 = matches!(
+                            network::filter::host_destination(flow.key.dst_addr),
+                            IpAddress::Ipv4(_)
+                        );
+                        if payload[0] != if host_ipv4 { 0 } else { 129 }
                             || payload[1] != 0
                             || (!ipv4 && len > IPV6_PAYLOAD_LEN)
                         {
@@ -278,6 +297,7 @@ impl<const FLOWS: usize> PingProxy<FLOWS> {
                         if !flow.sequences.received(seq) {
                             continue;
                         }
+                        payload[0] = if ipv4 { 0 } else { 129 };
                         payload[4..6].copy_from_slice(&flow.key.src_port.to_be_bytes());
                         let mut frame = [0; MAX_FRAME_LEN];
                         let header = match (flow.key.dst_addr, flow.key.src_addr) {
