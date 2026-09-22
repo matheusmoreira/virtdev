@@ -231,6 +231,8 @@ qemu_pid=''
 socat_pid=''
 install_cleanup_phase=0
 install_cleanup_signal_status=0
+install_spawn_phase=0
+install_pending_signal_status=0
 
 # Child processes retain open image/socket/cache descriptors after their
 # paths are unlinked. Treat QEMU and the progress bridge as owned resources:
@@ -307,8 +309,19 @@ install_cleanup_signal() {
   local -r status="${1}"
   if (( install_cleanup_phase )); then
     (( install_cleanup_signal_status )) || install_cleanup_signal_status="${status}"
+  elif (( install_spawn_phase )); then
+    (( install_pending_signal_status )) || install_pending_signal_status="${status}"
   else
     exit "${status}"
+  fi
+}
+
+# The background child exists before Bash assigns $!. Defer cancellation until
+# ownership is registered so ordinary cleanup can terminate and reap it.
+install_spawn_complete() {
+  install_spawn_phase=0
+  if (( install_pending_signal_status )); then
+    exit "${install_pending_signal_status}"
   fi
 }
 
@@ -317,7 +330,7 @@ cleanup_partial_installation() {
   trap - EXIT
   set +e
 
-  local children_terminal=1
+  local children_terminal=$(( !install_spawn_phase ))
   if ! child_terminate_and_reap "${socat_pid}" socat; then
     children_terminal=0
   else
@@ -456,6 +469,7 @@ declare -a install_network_argv=()
 qemu_network_command install_network_argv "${installation_directory}"
 declare -a inspection_opt=()
 [[ -z "${flags[inspect]:-}" ]] || inspection_opt=(--inspect "${flags[inspect]}")
+install_spawn_phase=1
 "${virtdev_libexec_directory}/virtdev-netexec" \
     --runtime-dir "${installation_directory}" --zone wan "${inspection_opt[@]}" -- \
   qemu-system-x86_64 \
@@ -486,6 +500,7 @@ declare -a inspection_opt=()
     -fw_cfg name=opt/virtdev/dns,string="${qemu_dns}" \
     "${qemu_extra_args[@]+"${qemu_extra_args[@]}"}" &
 qemu_pid=$!
+install_spawn_complete
 
 socket_deadline=$(( SECONDS + VIRTDEV_INSTALL_SOCKET_TIMEOUT ))
 while [[ ! -S "${install_sock}" ]]; do
@@ -522,8 +537,10 @@ progress_failure=''
 guest_contract_seen=0
 if [[ -S "${install_sock}" ]]; then
   mkfifo "${progress_fifo}"
+  install_spawn_phase=1
   socat -u UNIX-CONNECT:"${install_sock}" - > "${progress_fifo}" 2>/dev/null &
   socat_pid=$!
+  install_spawn_complete
 
   progress_deadline=$(( SECONDS + VIRTDEV_INSTALL_PROGRESS_TIMEOUT ))
   progress_records=0

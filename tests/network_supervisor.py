@@ -1,7 +1,9 @@
 """Real backend/supervisor process ownership and inherited-pipe readiness."""
+import ctypes
 import os
 from pathlib import Path
 import signal
+import shutil
 import socket
 import subprocess
 import sys
@@ -174,6 +176,100 @@ fi' DEBUG
                         finally: os.close(owned_fd)
                     pid_file.unlink()
                     (self.path/'network.sock').unlink(missing_ok=True)
+
+
+    def test_installer_signals_register_and_reap_supervisor_and_bridge(self):
+        # Adopt fixture grandchildren only for failure cleanup. Passing cases
+        # require the installer/supervisor to reap them before this test does.
+        libc = ctypes.CDLL(None, use_errno=True)
+        previous = ctypes.c_int()
+        self.assertEqual(libc.prctl(37, ctypes.byref(previous), 0, 0, 0), 0)
+        self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
+        fixtures = self.path/'bin'
+        fixtures.mkdir()
+        for source, name in [('qemu-img-install', 'qemu-img'),
+                             ('qemu-system-x86_64-install', 'qemu-system-x86_64')]:
+            shutil.copyfile(ROOT/'tests/fixtures'/source, fixtures/name)
+            (fixtures/name).chmod(0o700)
+        for name in ('disk.iso', 'code.fd', 'vars.fd', 'progress'):
+            (self.path/name).touch()
+        key = self.path/'id'
+        subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', '',
+                        '-f', str(key)], check=True, timeout=5)
+        gate = self.path/'installer-gate.bash'
+        gate.write_text('''
+trap 'if [[ "$0" == "${VIRTDEV_TEST_INSTALLER}" && "${BASH_COMMAND}" == "${VIRTDEV_TEST_ASSIGNMENT}" ]]; then
+  printf "%s\n" "$!" > "${VIRTDEV_TEST_SPAWN_PID}"
+  kill -STOP "$$"
+fi' DEBUG
+''')
+        try:
+            for assignment in ('qemu_pid=$!', 'socat_pid=$!'):
+                for interruption in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    with self.subTest(assignment=assignment, signal=interruption):
+                        case = self.path/f'install-{assignment[:5]}-{interruption}'
+                        case.mkdir()
+                        runtime = case/'store/installation'
+                        pid_file = case/'spawned.pid'
+                        qemu_file = case/'qemu.pid'
+                        for name in ('config', 'run', 'locks'):
+                            (case/name).mkdir()
+                        env = dict(os.environ, PATH=str(fixtures)+':'+os.environ['PATH'],
+                                   BASH_ENV=str(gate), NO_COLOR='1',
+                                   VIRTDEV_TEST_INSTALLER=str(PREFIX/'bin/virtdev-install'),
+                                   VIRTDEV_TEST_ASSIGNMENT=assignment,
+                                   VIRTDEV_TEST_SPAWN_PID=str(pid_file),
+                                   VIRTDEV_HOME=str(case/'store'), VIRTDEV_CACHE=str(case/'cache'),
+                                   XDG_CONFIG_HOME=str(case/'config'), XDG_RUNTIME_DIR=str(case/'run'),
+                                   VIRTDEV_LOCK_DIRECTORY=str(case/'locks'),
+                                   VIRTDEV_ISO=str(self.path/'disk.iso'), VIRTDEV_SSH_KEY=str(key),
+                                   OVMF_CODE=str(self.path/'code.fd'), OVMF_VARS=str(self.path/'vars.fd'),
+                                   VIRTDEV_INSTALL_SOCKET_TIMEOUT='10', VIRTDEV_INSTALL_PROGRESS_TIMEOUT='10',
+                                   VIRTDEV_INSTALL_SHUTDOWN_TIMEOUT='2',
+                                   QEMU_TEST_MODE='stuck' if assignment.startswith('qemu') else 'progress',
+                                   QEMU_PROGRESS_FILE=str(self.path/'progress'),
+                                   QEMU_PID_FILE=str(qemu_file), QEMU_TERM_FILE=str(case/'qemu.term'))
+                        log = (self.path/f'log-{len(self.logs)}').open('wb')
+                        self.logs.append(log)
+                        installer = subprocess.Popen([str(PREFIX/'bin/virtdev-install')],
+                                                     env=env, stdout=log, stderr=subprocess.STDOUT)
+                        self.children.append(installer)
+                        owned = {}
+                        try:
+                            self.until(pid_file.exists)
+                            owned[int(pid_file.read_text())] = None
+                            self.until(lambda: (runtime/'network.state').exists() and
+                                       (runtime/'network.state').read_text().split()[1:2] == ['ready'])
+                            self.until(qemu_file.exists)
+                            for pid in (int((runtime/'network.owner').read_text().split()[1]),
+                                        int((runtime/'network.state').read_text().split()[2]),
+                                        int(qemu_file.read_text())):
+                                owned[pid] = None
+                            for pid in owned:
+                                owned[pid] = os.pidfd_open(pid)
+                            os.kill(installer.pid, interruption)
+                            os.kill(installer.pid, signal.SIGCONT)
+                            self.assertEqual(installer.wait(timeout=12), 128+interruption)
+                            for pid in owned:
+                                self.assertFalse(Path(f'/proc/{pid}').exists(),
+                                                 f'cancelled installer left owned process {pid}')
+                            self.assertFalse(runtime.exists(), 'reaped failure must remove staging')
+                        finally:
+                            if installer.poll() is None:
+                                os.kill(installer.pid, signal.SIGCONT)
+                                installer.terminate()
+                                try: installer.wait(timeout=12)
+                                except subprocess.TimeoutExpired: installer.kill(); installer.wait()
+                            for pid, fd in owned.items():
+                                if fd is not None:
+                                    try: signal.pidfd_send_signal(fd, signal.SIGKILL)
+                                    except ProcessLookupError: pass
+                                    finally: os.close(fd)
+                            for pid in owned:
+                                try: os.waitpid(pid, 0)
+                                except ChildProcessError: pass
+        finally:
+            self.assertEqual(libc.prctl(36, previous.value, 0, 0, 0), 0)
 
 if __name__ == '__main__':
     unittest.main()
