@@ -9,7 +9,7 @@ use network::filter::{HostPort, Policy, Zone};
 use network::stack::Protocol;
 use network_linux::io::{Errno, Event, Poller, UnixListener, monotonic_now};
 use network_linux::monitor::Monitor;
-use network_linux::reactor::{Reactor, State};
+use network_linux::reactor::{Error as ReactorError, Reactor, State};
 use network_linux::route::RouteLookup;
 use network_linux::tcp::{TcpBuffers, TcpProxy, Timeouts};
 use smoltcp::iface::SocketStorage;
@@ -175,8 +175,8 @@ unsafe extern "C" fn virtdev_entry(stack: *const usize) -> ! {
         ready_fd,
     ) {
         Ok(()) => exit(0),
-        Err(()) => {
-            message(b"virtdev-net: backend stopped after transport or startup failure\n");
+        Err(error) => {
+            error.report();
             exit(1);
         }
     }
@@ -190,84 +190,87 @@ fn run(
     udp_endpoint: Option<(IpAddress, u16)>,
     policy: Option<Policy>,
     ready_fd: Option<i32>,
-) -> Result<(), ()> {
-    let now = monotonic_now().map_err(|_| ())?;
-    let mut monitor = Monitor::new(inspection).map_err(|_| ())?;
+) -> Result<(), Failure> {
+    let now = monotonic_now().map_err(|e| Failure::io(b"startup clock failed", e))?;
+    let mut monitor =
+        Monitor::new(inspection).map_err(|e| Failure::io(b"startup inspection failed", e))?;
     let mut storage = [SocketStorage::EMPTY; FLOWS];
     let mut buffers = [const { TcpBuffers::<BUFFER_SIZE>::new() }; FLOWS];
-    let mut ping = network_linux::icmp::PingProxy::new().map_err(|_| ())?;
-    let mut udp = network_linux::udp::UdpProxy::new().map_err(|_| ())?;
-    let mut proxy =
-        TcpProxy::new(now, &mut storage, &mut buffers, Timeouts::default()).map_err(|_| ())?;
-    proxy.enable_udp(&mut udp).map_err(|_| ())?;
-    proxy.enable_ping(&mut ping).map_err(|_| ())?;
+    let mut ping = network_linux::icmp::PingProxy::new()
+        .map_err(|e| Failure::io(b"startup ICMP proxy failed", e))?;
+    let mut udp = network_linux::udp::UdpProxy::new()
+        .map_err(|e| Failure::io(b"startup UDP proxy failed", e))?;
+    let mut proxy = TcpProxy::new(now, &mut storage, &mut buffers, Timeouts::default())
+        .map_err(|e| Failure::io(b"startup TCP proxy failed", e))?;
+    proxy
+        .enable_udp(&mut udp)
+        .map_err(|e| Failure::io(b"startup UDP registration failed", e))?;
+    proxy
+        .enable_ping(&mut ping)
+        .map_err(|e| Failure::io(b"startup ICMP registration failed", e))?;
     let mut routes = policy
         .as_ref()
         .map(|_| RouteLookup::new())
         .transpose()
-        .map_err(|_| ())?;
+        .map_err(|e| Failure::io(b"startup route lookup failed", e))?;
     if let Some(routes) = &routes {
         proxy
             .watch_policy_changes(routes.descriptor())
-            .map_err(|_| ())?;
+            .map_err(|e| Failure::io(b"startup route watch failed", e))?;
     }
     if let Some(port) = ssh {
-        let port = proxy.listen_ssh(port).map_err(|_| ())?;
+        let port = proxy
+            .listen_ssh(port)
+            .map_err(|e| Failure::io(b"startup SSH listener failed", e))?;
         message(b"virtdev-net: ssh-port=");
-        let mut digits = [0u8; 5];
-        let mut value = port;
-        let mut offset = digits.len();
-        loop {
-            offset -= 1;
-            digits[offset] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
-        message(&digits[offset..]);
+        number(port);
         message(b"\n");
     }
-    let listener = UnixListener::bind(path).map_err(|_| ())?;
-    let accept_poller = Poller::new().map_err(|_| ())?;
+    let listener =
+        UnixListener::bind(path).map_err(|e| Failure::io(b"startup network listener failed", e))?;
+    let accept_poller =
+        Poller::new().map_err(|e| Failure::io(b"startup accept poller failed", e))?;
     accept_poller
         .add(listener.descriptor(), 0, EPOLLIN)
-        .map_err(|_| ())?;
+        .map_err(|e| Failure::io(b"startup accept registration failed", e))?;
     message(b"virtdev-net: listening\n");
     ready(ready_fd, b"listening\n")?;
     let deadline = now + Duration::from_secs(30);
     let stream = loop {
-        if monotonic_now().map_err(|_| ())? >= deadline {
-            return Err(());
+        if monotonic_now().map_err(|e| Failure::io(b"startup clock failed", e))? >= deadline {
+            return Err(Failure::condition(b"startup network connection timed out"));
         }
         match listener.accept() {
             Ok(stream) => break stream,
             Err(Errno::EAGAIN | Errno::EINTR) => {}
-            Err(_) => return Err(()),
+            Err(e) => return Err(Failure::io(b"startup network accept failed", e)),
         }
         let mut events = [Event { events: 0, data: 0 }];
         match accept_poller.wait(&mut events, 100) {
             Ok(_) | Err(Errno::EINTR) => {}
-            Err(_) => return Err(()),
+            Err(e) => return Err(Failure::io(b"startup accept wait failed", e)),
         }
     };
     drop(accept_poller);
     drop(listener);
-    let mut reactor = Reactor::new(stream, &proxy).map_err(|_| ())?;
+    let mut reactor =
+        Reactor::new(stream, &proxy).map_err(|e| Failure::io(b"startup reactor failed", e))?;
     message(b"virtdev-net: connected\n");
     ready(ready_fd, b"connected\n")?;
     if let Some(fd) = ready_fd {
         // SAFETY: the inherited readiness descriptor is consumed by this process.
         unsafe {
-            linux::system_calls::close(fd).map_err(|_| ())?;
+            linux::system_calls::close(fd)
+                .map_err(|e| Failure::io(b"startup readiness close failed", e))?;
         }
     }
     loop {
         if routes.as_ref().is_some_and(|routes| routes.changed()) {
-            message(b"virtdev-net: host routing changed; restart required\n");
-            return Err(());
+            return Err(Failure::condition(
+                b"host routing changed; restart required",
+            ));
         }
-        let now = monotonic_now().map_err(|_| ())?;
+        let now = monotonic_now().map_err(|e| Failure::io(b"runtime clock failed", e))?;
         let mut admit = |key: &network::stack::FlowKey| {
             if let (Some(policy), Some(routes)) = (&policy, &mut routes) {
                 let destination = network::filter::host_destination(key.dst_addr);
@@ -284,13 +287,13 @@ fn run(
         };
         match reactor
             .drive(now, &mut proxy, &mut admit, &mut monitor)
-            .map_err(|_| ())?
+            .map_err(Failure::reactor)?
         {
             State::Closed => return Ok(()),
             State::Yield => {}
             State::Idle => reactor
                 .wait(now, proxy.poll_at(now), 1000)
-                .map_err(|_| ())?,
+                .map_err(|e| Failure::io(b"runtime reactor wait failed", e))?,
         }
     }
 }
@@ -298,16 +301,73 @@ fn run(
 // Two small records on a private inherited pipe: first all listeners and policy
 // resources exist, then QEMU has connected and its reactor is installed. A short
 // or failed write aborts startup; no filesystem path is accepted as authority.
-fn ready(fd: Option<i32>, bytes: &[u8]) -> Result<(), ()> {
+fn ready(fd: Option<i32>, bytes: &[u8]) -> Result<(), Failure> {
     if let Some(fd) = fd {
         // SAFETY: bytes is readable throughout this bounded write.
         let count = unsafe { linux::system_calls::write(fd, bytes.as_ptr(), bytes.len()) }
-            .map_err(|_| ())?;
+            .map_err(|e| Failure::io(b"startup readiness write failed", e))?;
         if count != bytes.len() {
-            return Err(());
+            return Err(Failure::condition(b"startup readiness short write"));
         }
     }
     Ok(())
+}
+
+// Context comes only from static call-site labels; kernel errors retain their
+// numeric errno. Non-syscall failures name their reason without inventing errno.
+struct Failure {
+    context: &'static [u8],
+    errno: Option<Errno>,
+}
+
+impl Failure {
+    fn io(context: &'static [u8], errno: Errno) -> Self {
+        Self {
+            context,
+            errno: Some(errno),
+        }
+    }
+
+    fn condition(context: &'static [u8]) -> Self {
+        Self {
+            context,
+            errno: None,
+        }
+    }
+
+    fn reactor(error: ReactorError) -> Self {
+        match error {
+            ReactorError::Io(errno) => Self::io(b"runtime reactor I/O failed", errno),
+            ReactorError::OversizedFrame => Self::condition(b"runtime reactor: oversized frame"),
+            ReactorError::TruncatedFrame => Self::condition(b"runtime reactor: truncated frame"),
+            ReactorError::InvalidState => Self::condition(b"runtime reactor: invalid state"),
+        }
+    }
+
+    fn report(self) {
+        message(b"virtdev-net: ");
+        message(self.context);
+        if let Some(errno) = self.errno {
+            message(b" (errno=");
+            number(errno.number());
+            message(b")");
+        }
+        message(b"\n");
+    }
+}
+
+fn number(mut value: u16) {
+    let mut digits = [0u8; 5];
+    let mut offset = digits.len();
+    loop {
+        offset -= 1;
+        digits[offset] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    message(&digits[offset..]);
 }
 
 fn message(bytes: &[u8]) {
