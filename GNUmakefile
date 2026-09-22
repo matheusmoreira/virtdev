@@ -50,11 +50,13 @@ all: $(compiled_helpers) $(network_helper) $(inspection_helper) $(manpages)
 
 # Cargo tracks the complete vendored/path dependency graph. A single release
 # build supplies the exact executable used in the source tree and install image.
-# Pin its output directory so Cargo configuration cannot redirect the build away
-# from the executable copied below.
+# Keep build products under network/target and select Cargo's reported artifact;
+# a configured target triple adds a subdirectory even for the native target.
 $(network_helper): FORCE
-	$(CARGO) build --manifest-path network/Cargo.toml --target-dir network/target --package network-linux --features runtime --release --locked --offline
-	install -m 0755 network/target/release/virtdev-net $@
+	@set -eu; report="$$(mktemp)"; trap 'rm -f -- "$$report"' EXIT; \
+	$(CARGO) build --manifest-path network/Cargo.toml --target-dir network/target --package network-linux --features runtime --release --locked --offline --message-format=json-render-diagnostics > "$$report"; \
+	helper="$$(jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "virtdev-net" and .target.kind == ["bin"] and .executable != null) | .executable] | if length == 1 then .[0] else error("expected one network executable") end' "$$report")"; \
+	install -m 0755 -- "$$helper" "$@"
 
 $(inspection_helper): network/tools/inspect_packets.py
 	install -m 0755 $< $@

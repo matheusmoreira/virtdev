@@ -63,6 +63,8 @@ chmod 0755 "${test_tmp}/network/target/release/virtdev-net"
 export VIRTDEV_TEST_CARGO
 VIRTDEV_TEST_CARGO="$(command -v cargo)"
 export VIRTDEV_TEST_CARGO_LOG="${test_tmp}/cargo.log"
+export CARGO_HOME="${test_tmp}/cargo-home"
+unset CARGO_BUILD_TARGET
 export CARGO_TARGET_DIR="${test_tmp}/redirected-target"
 export CARGO_BUILD_JOBS=1
 cat > "${test_tmp}/cargo-wrapper" <<'EOF'
@@ -91,6 +93,27 @@ fi
 cmp -- "${test_tmp}/network/target/release/virtdev-net" \
   "${test_tmp}/libexec/virtdev/virtdev-net"
 
+# A configured target triple adds a directory even when it selects this host.
+# Keep a stale default artifact to distinguish the built executable by behavior.
+fixture_host="$(rustc -vV | sed -n 's/^host: //p')"
+[[ -n "${fixture_host}" ]]
+# Cargo may hardlink this name to its cached executable. Replace the directory
+# entry so the stale fixture does not overwrite the cache through that link.
+rm -- "${test_tmp}/network/target/release/virtdev-net"
+printf '#!/usr/bin/env bash\nprintf "stale network helper\\n"\n' \
+  > "${test_tmp}/network/target/release/virtdev-net"
+CARGO_BUILD_TARGET="${fixture_host}" run_make libexec/virtdev/virtdev-net
+[[ "$("${test_tmp}/libexec/virtdev/virtdev-net")" == 'fresh network helper' ]]
+cmp -- "${test_tmp}/network/target/${fixture_host}/release/virtdev-net" \
+  "${test_tmp}/libexec/virtdev/virtdev-net"
+mkdir "${test_tmp}/.cargo"
+printf '[build]\ntarget = "%s"\n' "${fixture_host}" > "${test_tmp}/.cargo/config.toml"
+run_make libexec/virtdev/virtdev-net
+[[ "$("${test_tmp}/libexec/virtdev/virtdev-net")" == 'fresh network helper' ]]
+rm -- "${test_tmp}/.cargo/config.toml"
+# Force a fresh default-target artifact before the check recipe below.
+rm -- "${test_tmp}/network/target/release/virtdev-net"
+
 # Substitute minimal fixture tests while executing the actual Cargo recipes.
 printf ':\n' > "${test_tmp}/tests/run"
 cat > "${test_tmp}/network/tools/test_fixture.py" <<'EOF'
@@ -114,3 +137,4 @@ fi
 [[ ! -e "${CARGO_TARGET_DIR}" ]]
 printf 'ok - network build installs the fresh helper despite redirected Cargo output\n'
 printf 'ok - network check uses the configured Cargo command and canonical target directory\n'
+printf 'ok - environment and configuration target triples install the reported Cargo artifact\n'
