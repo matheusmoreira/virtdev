@@ -169,6 +169,17 @@ def check_node(number):
         require(flags & VFIO_GROUP_FLAGS_VIABLE, f"{node} is not viable")
 
 
+def check_qemu():
+    # Some QEMU builds exit successfully even for a nonexistent device,help.
+    for device, properties in (("vfio-pci", {"host", "multifunction", "addr"}),
+                               ("pcie-root-port", {"chassis", "hotplug"})):
+        result = subprocess.run(["qemu-system-x86_64", "-device", device + ",help"],
+                                stdout=subprocess.PIPE, text=True, timeout=3)
+        supported = set(re.findall(r"^\s*([\w-]+)=", result.stdout, re.M))
+        require(result.returncode == 0 and properties <= supported,
+                f"QEMU lacks the required {device} properties")
+
+
 def probe(token):
     limit, expected = token.split(",", 1)
     devices = inventory(expected.split(",", 1)[0])
@@ -181,10 +192,7 @@ def probe(token):
     require(available and int(available[1]) >= int(limit) * 1024,
             f"less than {limit} MiB available for guest RAM and overhead")
     check_node(expected.split(",")[2])
-    for device in ("vfio-pci", "pcie-root-port"):
-        result = subprocess.run(["qemu-system-x86_64", "-device", device + ",help"],
-                                stdout=subprocess.DEVNULL, timeout=3)
-        require(result.returncode == 0, f"QEMU lacks {device}")
+    check_qemu()
 
 
 def main(action, *args):

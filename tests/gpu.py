@@ -163,10 +163,11 @@ class Host(unittest.TestCase):
             write(vfio.PROC / "meminfo", "MemAvailable: 21000000 kB")
             with patch.object(vfio, "check_node") as check, patch.object(vfio.subprocess, "run") as run:
                 run.return_value.returncode = 0
+                run.return_value.stdout = "  host=<str>\n  addr=<str>\n  multifunction=<bool>\n  hotplug=<bool>\n  chassis=<uint8>\n"
                 vfio.probe(token)
                 check.assert_called_once_with("27")
                 self.assertEqual(run.call_count, 2)
-                run.return_value.returncode = 1
+                run.return_value.stdout = ""
                 with self.assertRaisesRegex(ValueError, "QEMU"):
                     vfio.probe(token)
 
