@@ -43,7 +43,7 @@ iso_scripts := iso/profiledef.sh \
 	iso/airootfs/root/virtdev/timezone \
 	iso/airootfs/root/virtdev/virtdev-ssh-hostkeys
 test_scripts := $(wildcard tests/run tests/test-*.bash tests/fixtures/*)
-shell_sources := $(scripts) $(private_scripts) $(libraries) $(iso_scripts) $(test_scripts)
+shell_sources := $(scripts) $(filter-out libexec/virtdev/virtdev-vfio,$(private_scripts)) $(libraries) $(iso_scripts) $(test_scripts)
 manpages := $(patsubst %.scd,%,$(wildcard man/*.scd))
 
 all: $(compiled_helpers) $(network_helper) $(inspection_helper) $(manpages)

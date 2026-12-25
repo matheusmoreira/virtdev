@@ -34,7 +34,8 @@ root service or firewall setup. A project's default zone comes from its host-sid
 
 - Arch Linux host, bash >= 5.3
 - KVM-capable CPU, QEMU (`qemu-system-x86`), OVMF (`edk2-ovmf`)
-- OpenSSH (`openssh`), socat, jq, rsync, archiso; Python for packet inspection
+- OpenSSH (`openssh`), socat, jq, rsync, archiso. Python 3 for packet inspection
+  and optional [dedicated GPU checks](#dedicated-gpu)
 
 ### Install
 
@@ -153,6 +154,58 @@ virtdev ssh myproject             # develop
 virtdev stop myproject            # shut down (ACPI, SIGTERM fallback)
 virtdev start myproject           # boot again later
 ```
+
+### Dedicated GPU
+
+Experimental on x86-64. Reserve a secondary PCIe GPU and its HDA audio
+function on `vfio-pci` at boot. Keep a separate host boot display and
+leave the physical upstream bridge with the host. Verify DMA and interrupt
+remapping in the boot log and keep the reservation on recovery boots too.
+Choose one project you trust with the whole device. Firmware and device
+state can survive guest shutdown.
+
+Generate a candidate host policy from the actual display address. Inspect
+the JSON before saving it. These examples use a project named `flight`.
+
+```bash
+virtdev gpu template flight 0000:01:00.0
+config="${XDG_CONFIG_HOME:-$HOME/.config}/virtdev"
+mkdir -p "$config"
+(umask 077; set -C; virtdev gpu template flight 0000:01:00.0 > "$config/gpu")
+VIRTDEV_VM_MEMORY=16384 virtdev gpu check flight
+```
+
+The single `gpu` file binds the canonical store and project name to the
+addresses, vendor, device and subsystem IDs of both functions and their
+bridge. Keep it outside VM images and backups. Update it deliberately
+after a move. A check without this file lists display candidates.
+
+Before granting access each boot, verify that the native IOMMU group
+contains only the pair and possibly its upstream bridge, and that no
+other device is downstream of the bridge. Never use ACS overrides,
+unsafe interrupts or no-IOMMU mode. For example, inspect the current
+group on the host with
+
+```bash
+group=$(readlink -e /sys/bus/pci/devices/0000:01:00.0/iommu_group)
+ls -l "$group/devices"
+sudo journalctl -kb -g 'DMAR|IOMMU|remapping'
+```
+
+After review, an administrator can delegate this boot's group node to
+the launching account, for example with
+`sudo setfacl -m "u:$(id -u):rw" "/dev/vfio/${group##*/}"`.
+This grants access to other processes of that account too. Leave the
+control device alone. Remove the grant after the VM stops with
+`sudo setfacl -x "u:$(id -u)" "/dev/vfio/${group##*/}"`.
+
+Run `gpu check` again. It tests access and VFIO group viability in a
+temporary systemd user service. It checks the effective locked memory
+limit and available RAM against guest RAM plus 1024 MiB. If the manager's
+hard limit is too low, configure the specific `user@UID.service` instance
+on the host and restart the manager at a safe time. This interrupts
+running VMs. The check does not pin RAM, start a VM, reset the GPU or
+change permissions.
 
 ### Provisioning
 
@@ -349,6 +402,8 @@ All commands are available as `virtdev <command>` (dispatcher) or
 |---------|-------------|
 | `virtdev-status <machine>` | Print `running`, `running-offline`, `stopped`, `starting`, `stopping`, or `unknown` |
 | `virtdev-port <machine>` | Print SSH port of a running virtual machine |
+| `virtdev-gpu template <project> <device>` | Print a candidate dedicated GPU policy |
+| `virtdev-gpu check <project>` | Check VFIO launch prerequisites |
 | `virtdev-pid <machine>` | Print QEMU process ID |
 | `virtdev-path <machine> [resource]` | Print an existing machine data/runtime resource path |
 | `virtdev-disk <project>` | Show disk usage info |

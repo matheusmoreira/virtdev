@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154  # helper path supplied by import
+# Optional, host-authorized display/audio assignment. No PCI selection or
+# resource-limit changes on ordinary starts.
+set -euo pipefail
+import integer
+
+# gpu_prepare <result> <project-dir> <guest-MiB>
+# Freeze the verified PCI inventory, including the group for this invocation
+# only. Test MEMLOCK inside a disposable user service, never in the login shell.
+gpu_prepare() {
+  local -n _gpu_result="${1}"
+  local -r directory="${2}" memory="${3}"
+  local -r config="${XDG_CONFIG_HOME:-${HOME}/.config}/virtdev/gpu"
+  local -r helper="${virtdev_libexec_directory}/virtdev-vfio"
+  local devices limit frozen
+  _gpu_result=''
+  integer_is_bounded_positive "${memory}" 2147483647 || {
+    printf >&2 'GPU launch requires a positive guest memory size in MiB.\n'
+    return 1
+  }
+  devices="$("${helper}" prepare "${directory}" "${config}")" || return 1
+  limit=$(( memory + 1024 ))
+  frozen="${limit},${devices}"
+  timeout --kill-after=1 15 systemd-run --user --quiet --pipe --wait --collect \
+    --property="LimitMEMLOCK=${limit}M" -- "${helper}" probe "${frozen}" || return 1
+  _gpu_result="${frozen}"
+}

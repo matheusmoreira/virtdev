@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2154  # helper path supplied by import
+# virtdev-gpu template <project> <device>  Print a proposed host policy.
+# virtdev-gpu check <project>              Check a launch without attaching.
+# Exit 1 for failed checks, 2/3 for invalid/missing projects, 64 for usage.
+set -euo pipefail
+
+# shellcheck disable=SC1090,SC1091
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
+import arguments project gpu
+
+# shellcheck disable=SC2034  # parser uses namerefs
+declare -A spec=() flags=()
+# shellcheck disable=SC2034
+declare -a spec_positionals=('check|template' project 'device?') positional=()
+arguments_parse spec flags positional "$@"
+set -- "${positional[@]}"
+case "${1}:$#" in
+  template:3|check:2) ;;
+  *) error 64 <<<"$(arguments_usage spec)" ;;
+esac
+validate_project_name "${2}"
+project_require_ordinary "${2}"
+directory="${VIRTDEV_HOME}/projects/${2}"
+case "${1}" in
+  template)
+    exec "${virtdev_libexec_directory}/virtdev-vfio" template "${directory}" "${3}"
+    ;;
+  check)
+    gpu_prepare token "${directory}" "${VIRTDEV_VM_MEMORY:-4096}" \
+      || error 1 <<<'GPU preflight failed. No devices were assigned.'
+    IFS=, read -r limit gpu audio group _ <<< "${token}"
+    printf 'gpu=%s audio=%s group=%s memlock_mib=%s\n' "${gpu}" "${audio}" "${group}" "${limit}"
+    ;;
+esac

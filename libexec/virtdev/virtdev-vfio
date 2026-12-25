@@ -1,0 +1,215 @@
+#!/usr/bin/env -S python3 -IB
+"""Read-only VFIO checks for one dedicated PCIe display/audio pair.
+
+No driver changes, device FDs, DMA mappings or resets. The caller supplies
+the store and project. Only an exact, host-approved inventory can be launched.
+"""
+
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import stat
+import struct
+import subprocess
+import sys
+
+PCI = Path("/sys/bus/pci/devices")
+MODULES = Path("/sys/module")
+VFIO = Path("/dev/vfio")
+PROC = Path("/proc")
+BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]")
+# Linux x86 <linux/vfio.h>, _IO(';', VFIO_BASE + n).
+VFIO_GET_API_VERSION = 0x3B64
+VFIO_CHECK_EXTENSION = 0x3B65
+VFIO_TYPE1V2_IOMMU = 3
+VFIO_GROUP_GET_STATUS = 0x3B67
+VFIO_GROUP_FLAGS_VIABLE = 1
+VFIO_GROUP_FLAGS_CONTAINER_SET = 2
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def read(path):
+    return path.read_text(encoding="ascii").strip()
+
+
+def identity(device):
+    fields = ("vendor", "device", "subsystem_vendor", "subsystem_device")
+    values = [read(device / field) for field in fields]
+    require(all(re.fullmatch(r"0x[0-9a-f]{4}", value) for value in values),
+            f"invalid PCI identity for {device.name}")
+    return ":".join(value[2:] for value in values)
+
+
+def inventory(address):
+    require(isinstance(address, str) and BDF.fullmatch(address) and address.endswith(".0"),
+            "expected a full PCI address such as 0000:01:00.0")
+    gpu = PCI / address
+    audio = PCI / (address[:-1] + "1")
+    port = gpu.resolve(strict=True).parent
+    require(BDF.fullmatch(port.name) and read(port / "class").startswith("0x0604"),
+            "display must be directly below a PCIe bridge")
+    require(audio.resolve(strict=True).parent == port, "audio is on a different bus")
+    require(read(gpu / "class") in ("0x030000", "0x030200"), "expected a display controller")
+    require(read(audio / "class") == "0x040300", "expected an HDA controller on function 1")
+    return {"gpu": address, "gpu_id": identity(gpu),
+            "audio": audio.name, "audio_id": identity(audio),
+            "bridge": port.name, "bridge_id": identity(port)}
+
+
+def profile(project, devices):
+    return {"store": str(project.parent.parent.resolve(strict=True)),
+            "project": project.name, **devices}
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "duplicate GPU policy field")
+        result[key] = value
+    return result
+
+
+def policy(path):
+    # Check the open descriptor so a replaced path cannot change what we parse.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+                and not info.st_mode & 0o022,
+                f"{path} must be a regular file owned by you and writable only by you")
+        data = stream.read(4097)
+        require(0 < len(data) <= 4096, "GPU policy must contain 1 to 4096 bytes")
+    fields = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    require(isinstance(fields, dict) and all(isinstance(v, str) for v in fields.values()),
+            "expected a JSON object with string fields")
+    return fields
+
+
+def show_candidates():
+    for dev in sorted(PCI.iterdir()):
+        if read(dev / "class") not in ("0x030000", "0x030200"):
+            continue
+        driver = (dev / "driver").resolve().name if (dev / "driver").exists() else "unbound"
+        print(f"{dev.name} {identity(dev)} driver={driver}", file=sys.stderr)
+
+
+def platform_checks():
+    for arg in read(PROC / "cmdline").split():
+        key, _, value = arg.partition("=")
+        flags = value.split(",")
+        unsafe = (key == "pcie_acs_override"
+                  or (key == "pci" and any(f.startswith(("disable_acs_redir", "config_acs"))
+                                           for f in flags))
+                  or (key in ("iommu", "intel_iommu", "amd_iommu", "intremap")
+                      and any(f in ("off", "pt", "nosid") for f in flags))
+                  or (key == "iommu.passthrough" and value not in ("0", "off", "false")))
+        require(not unsafe, f"unsupported isolation override {key}")
+    params = MODULES / "vfio_iommu_type1/parameters/allow_unsafe_interrupts"
+    require(read(params) == "N", "unsafe VFIO interrupts enabled")
+    noiommu = MODULES / "vfio/parameters/enable_unsafe_noiommu_mode"
+    if noiommu.exists():
+        require(read(noiommu) == "N", "unsafe VFIO no-IOMMU mode enabled")
+    # x86 remapped IRQ chip names are visible without access to the kernel log.
+    require(re.search(r"\bIR-(?:IO-APIC|PCI-MSI)", read(PROC / "interrupts")),
+            "cannot confirm interrupt remapping in /proc/interrupts")
+
+
+def snapshot(devices):
+    gpu, audio = PCI / devices["gpu"], PCI / devices["audio"]
+    port = PCI / devices["bridge"]
+    require(read(gpu / "boot_vga") == "0", "refusing the host boot display")
+    require(any((d / "boot_vga").is_file() and read(d / "boot_vga") == "1"
+                and (d / "driver").exists() and (d / "driver").resolve().name != "vfio-pci"
+                for d in PCI.iterdir()), "cannot confirm a separate host boot display")
+    group = (gpu / "iommu_group").resolve(strict=True)
+    require(re.fullmatch("[0-9]+", group.name)
+            and (audio / "iommu_group").resolve(strict=True) == group,
+            "GPU and audio must share a native IOMMU group")
+    pair = {gpu.name, audio.name}
+    members = {d.name for d in (group / "devices").iterdir()}
+    require(members in (pair, pair | {port.name}),
+            f"unexpected members of IOMMU group {group.name}: {sorted(members)}")
+    require({d.name for d in port.iterdir() if BDF.fullmatch(d.name)} == pair,
+            "the bridge reset would affect another PCI device")
+    require(read(group / "type") in ("DMA", "DMA-FQ"), "expected a translated DMA domain")
+    for region in read(group / "reserved_regions").splitlines():
+        require(region.split()[-1:] == ["msi"], f"unsupported reserved region {region}")
+    reset = read(gpu / "reset_method")
+    require(reset and reset != "none", "GPU reset method unavailable")
+    for dev in (gpu, audio):
+        driver = (dev / "driver").resolve(strict=True).name
+        require(driver == "vfio-pci", f"{dev.name} uses {driver}, expected vfio-pci")
+    platform_checks()
+    # Only validated PCI values and the live group cross the service boundary.
+    return ",".join((gpu.name, audio.name, group.name, devices["gpu_id"],
+                     devices["audio_id"], port.name, devices["bridge_id"]))
+
+
+def check_node(number):
+    # GET_STATUS needs no container attachment. Close even on error and let
+    # QEMU acquire exclusive ownership for the lifetime of the actual VM.
+    with open(VFIO / "vfio", "r+b", buffering=0) as control:
+        require(fcntl.ioctl(control, VFIO_GET_API_VERSION) == 0 and
+                fcntl.ioctl(control, VFIO_CHECK_EXTENSION, VFIO_TYPE1V2_IOMMU) > 0,
+                "VFIO type1 v2 unavailable")
+    node = VFIO / number
+    with open(node, "r+b", buffering=0) as group:
+        status = bytearray(struct.pack("II", 8, 0))
+        fcntl.ioctl(group, VFIO_GROUP_GET_STATUS, status)
+        _, flags = struct.unpack("II", status)
+        require(not flags & VFIO_GROUP_FLAGS_CONTAINER_SET, f"{node} is busy")
+        require(flags & VFIO_GROUP_FLAGS_VIABLE, f"{node} is not viable")
+
+
+def probe(token):
+    limit, expected = token.split(",", 1)
+    devices = inventory(expected.split(",", 1)[0])
+    require(snapshot(devices) == expected, "GPU or group changed during launch")
+    require(re.fullmatch("[1-9][0-9]{0,9}", limit), "invalid GPU memory limit")
+    soft, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    require(soft == resource.RLIM_INFINITY or soft >= int(limit) * 1024**2,
+            f"service MEMLOCK is {soft} bytes, need {limit} MiB. Check user@.service")
+    available = re.search(r"^MemAvailable:\s+(\d+) kB$", read(PROC / "meminfo"), re.M)
+    require(available and int(available[1]) >= int(limit) * 1024,
+            f"less than {limit} MiB available for guest RAM and overhead")
+    check_node(expected.split(",")[2])
+    for device in ("vfio-pci", "pcie-root-port"):
+        result = subprocess.run(["qemu-system-x86_64", "-device", device + ",help"],
+                                stdout=subprocess.DEVNULL, timeout=3)
+        require(result.returncode == 0, f"QEMU lacks {device}")
+
+
+def main(action, *args):
+    if action == "probe":
+        probe(*args)
+        return
+    project = Path(args[0])
+    if action == "template":
+        print(json.dumps(profile(project, inventory(args[1])), indent=2))
+        return
+    require(action == "prepare", "unknown VFIO operation")
+    config = Path(args[1])
+    if not config.exists():
+        show_candidates()
+        raise ValueError(f"missing {config}. Use virtdev gpu template {project.name} <address>")
+    fields = policy(config)
+    devices = inventory(fields.get("gpu"))
+    require(fields == profile(project, devices),
+            "GPU policy differs from the selected store, project or PCI inventory")
+    print(snapshot(devices))
+
+
+if __name__ == "__main__":
+    try:
+        main(*sys.argv[1:])
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        detail = "VFIO group busy" if getattr(exc, "errno", None) == errno.EBUSY else str(exc)
+        sys.exit(f"GPU check failed. {detail}")

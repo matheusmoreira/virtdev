@@ -22,11 +22,11 @@ import error
 self_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 readonly -a public_commands=(
-  backup console create destroy detach disk generation inspect install iso key
+  backup console create destroy detach disk generation gpu inspect install iso key
   list log maintain monitor move nuke path pid port recreate restore seal ssh
   stale start status stop transfer upgrade wait
 )
-readonly -a private_commands=(archive-gate copy-tree exchange file-state inspect-packets net netexec publish remove-tree stop-acpi)
+readonly -a private_commands=(archive-gate copy-tree exchange file-state inspect-packets net netexec publish remove-tree stop-acpi vfio)
 
 command_in() {
   local -r needle="${1}"

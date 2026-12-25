@@ -639,6 +639,7 @@ actual location. PKGBUILD installs `lib/virtdev/*` as a sibling of
 | `manifest` | resolve and normalize backup manifests; reject parent escapes and intermediate restore symlinks | none (caller-supplied) |
 | `backup-guest` | guest-side backup archive producer; rejects intermediate symlinks while preserving a final symlink object | 40 (returned) |
 | `frozen-input` | bounded durable copies and digest revalidation for inputs crossing irreversible phases | 40, 41, 42, 43, 44 (returned) |
+| `gpu` | host GPU policy, VFIO service checks and explicit project launch settings | none |
 | `mount` | locate containing and nested mounts before recursive operations | none (caller-supplied) |
 | `machine` | resolve project and maintenance machine targets into explicit kind, unit, data-root, and runtime-root descriptors; owns authoritative single-machine state mapping and fail-closed predicates | 2, 3 (returned) |
 | `project` | enumerate projects and enforce ordinary-project data operations (`project_require_ordinary`, batch state, generation and detached-state readers); compatibility state predicates delegate to `machine` | 3, 82 |

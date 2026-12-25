@@ -15,10 +15,10 @@ SCRIPT
 chmod 755 "${extension}"
 
 PATH="${test_tmp}:${PATH}" "${repository}/bin/virtdev" --help > "${test_tmp}/help"
-for command in start stop backup; do
+for command in start stop backup gpu; do
   [[ "$(grep -Ec "^  ${command}$" "${test_tmp}/help")" == 1 ]]
 done
-for helper in archive-gate copy-tree exchange file-state netexec publish remove-tree stop-acpi; do
+for helper in archive-gate copy-tree exchange file-state netexec publish remove-tree stop-acpi vfio; do
   if grep -Eq "^  ${helper}$" "${test_tmp}/help"; then
     printf 'private helper was advertised: %s\n' "${helper}" >&2
     exit 1
@@ -32,7 +32,7 @@ PATH="${test_tmp}:${PATH}" "${repository}/bin/virtdev" \
 [[ "$(< "${apply_patch_marker}")" == 'one two' ]]
 
 rm -f -- "${apply_patch_marker}"
-for helper in archive-gate copy-tree exchange file-state netexec publish remove-tree stop-acpi; do
+for helper in archive-gate copy-tree exchange file-state netexec publish remove-tree stop-acpi vfio; do
   ln -s "${extension}" "${test_tmp}/virtdev-${helper}"
   status=0
   PATH="${test_tmp}:${PATH}" "${repository}/bin/virtdev" "${helper}" \

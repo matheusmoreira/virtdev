@@ -9,7 +9,7 @@ arch=('x86_64')
 url='https://github.com/matheusmoreira/virtdev'
 license=('AGPL-3.0-or-later')
 depends=('bash>=5.3' 'qemu-img' 'qemu-system-x86' 'edk2-ovmf' 'openssh' 'socat' 'jq')
-optdepends=('archiso: installation ISO generation' 'rsync: backup, restore and transfer' 'python: packet inspection')
+optdepends=('archiso: installation ISO generation' 'rsync: backup, restore and transfer' 'python: packet inspection and dedicated GPU checks')
 makedepends=('git' 'rust' 'scdoc')
 checkdepends=('shellcheck' 'python' 'rsync')
 provides=('virtdev')
