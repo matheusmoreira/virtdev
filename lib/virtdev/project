@@ -45,9 +45,5 @@ project_require() {
 }
 
 project_require_ordinary() {
-  local -r project="${1}"
-  if ! machine_target_resolve "${project}"; then
-    error 3 <<<"Not an ordinary project target: ${project}"
-  fi
-  project_require "${project}"
+  machine_target_require "$1" || error 3 <<<"Ordinary project not found: $1"
 }

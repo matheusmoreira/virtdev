@@ -22,7 +22,7 @@ case "${1}:$#" in
 esac
 validate_project_name "${2}"
 project_require_ordinary "${2}"
-directory="${VIRTDEV_HOME}/projects/${2}"
+directory="${VIRTDEV_MACHINE_RUNTIME_DIR}"
 case "${1}" in
   template)
     exec "${virtdev_libexec_directory}/virtdev-vfio" template "${directory}" "${3}"
@@ -34,7 +34,7 @@ case "${1}" in
     printf 'gpu=%s audio=%s group=%s memlock_mib=%s\n' "${gpu}" "${audio}" "${group}" "${limit}"
     ;;
   status)
-    unit="virtdev-${2}"
+    unit="${VIRTDEV_MACHINE_UNIT}"
     case "$(machine_state "${2}")" in
       stopped) printf 'stopped\n'; exit 0 ;;
       running)

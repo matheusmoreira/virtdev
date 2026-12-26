@@ -150,6 +150,9 @@ ln "$HOME/peer" "$PROJECT/qmp.sock"
             "vfio-pci,host=0000:01:00.1,bus=vd-gpu-port,addr=0.1,id=vd-gpu-1"])
         self.assertEqual((self.project / "port").read_text(), "2222\n")
         (self.private / "virtdev-vfio").unlink()
+        alias = self.root / ("a" * 120)
+        alias.symlink_to(self.root / "store")
+        self.env["VIRTDEV_HOME"] = str(alias)
         self.assertEqual(self.invoke("gpu", "status", "probe"), "attached")
         self.assertEqual(self.invoke("status", "probe"), "running")
         for mode in ("partial", "unrealized", "unrelated"):
