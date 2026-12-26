@@ -25,6 +25,9 @@ terminal_write() {
 vm_started=0
 unit_owned=1
 unit=virtdev-probe
+project=probe
+launch_id=original
+machine_invocation() { echo "${test_launch:-original}"; }
 project_directory="${test_tmp}/start-runtime"
 VIRTDEV_STOP_TIMEOUT=1
 VIRTDEV_LIFECYCLE_STOP_STATE=inactive
@@ -39,6 +42,8 @@ if [[ "${start_cleanup_output}" != *'VM is terminal, but runtime cleanup was inc
   exit 1
 fi
 
+start_cleanup_output="$(test_launch=restarted cleanup_failed_start 2>&1)"
+[[ "${start_cleanup_output}" == *'Preserving runtime controls.'* ]]
 VIRTDEV_LIFECYCLE_STOP_STATE=unknown
 lifecycle_stop_and_clean() { return "${lifecycle_stop_indeterminate}"; }
 start_cleanup_output="$(cleanup_failed_start 2>&1)"

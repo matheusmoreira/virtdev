@@ -81,7 +81,7 @@ output="${test_tmp}/output"
 status=0
 VIRTDEV_HOME="${test_tmp}/invalid-home" \
 NO_COLOR=1 \
-  "${repository}/bin/virtdev-install" \
+  "${repository}/bin/virtdev-install" probe \
     --dns 999.1.1.1 >"${output}" 2>&1 || status=$?
 if (( status != 15 )) \
     || [[ -e "${test_tmp}/invalid-home" ]] \
@@ -93,7 +93,7 @@ fi
 
 status=0
 NO_COLOR=1 \
-  "${repository}/bin/virtdev-install" \
+  "${repository}/bin/virtdev-install" probe \
     --dns '' >"${output}" 2>&1 || status=$?
 if (( status != 15 )); then
   printf 'installer accepted an explicitly empty DNS value\n' >&2
@@ -104,7 +104,7 @@ fi
 status=0
 VIRTDEV_INSTALL_DNS=999.1.1.1 \
 NO_COLOR=1 \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
 if (( status != 15 )); then
   printf 'installer accepted an invalid VIRTDEV_INSTALL_DNS value\n' >&2
   exit 1
@@ -113,7 +113,7 @@ fi
 status=0
 VIRTDEV_DNS=999.1.1.1 \
 NO_COLOR=1 \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
 if (( status != 15 )); then
   printf 'installer compatibility DNS alias is not validated\n' >&2
   exit 1
@@ -122,7 +122,7 @@ fi
 status=0
 VIRTDEV_PACKAGES="${test_tmp}/missing-packages" \
 NO_COLOR=1 \
-  "${repository}/bin/virtdev-install" \
+  "${repository}/bin/virtdev-install" probe \
     --dns 2001:4860:4860::8888 >"${output}" 2>&1 || status=$?
 if (( status != 11 )); then
   printf 'installer rejected a valid explicit IPv6 DNS value\n' >&2
