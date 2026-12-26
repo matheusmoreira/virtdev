@@ -197,7 +197,7 @@ fi
 pacman_cache="${VIRTDEV_CACHE}/pacman"
 mkdir -p "${pacman_cache}"
 store_run admit "${project}"
-installation_directory="${VIRTDEV_HOME}/installation-stage"
+installation_directory="$(realpath -e -- "${VIRTDEV_HOME}")/installation-stage"
 if [[ -e "${installation_directory}" || -L "${installation_directory}" ]]; then
   error 6 <<<"Unfinished installation. Check for live children and inspect: ${installation_directory}"
 fi

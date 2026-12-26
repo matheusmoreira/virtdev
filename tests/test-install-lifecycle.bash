@@ -176,7 +176,10 @@ if [[ -e "${failed_home}/installation-stage" || -e "${failed_home}/projects/prob
 fi
 
 success_home="${test_tmp}/success-home"
-run_installer "${success_home}" progress "${test_tmp}/complete.progress" 0 \
+mkdir "${success_home}"
+success_alias="${test_tmp}/$(printf '%0120d' 0)"
+ln -s "${success_home}" "${success_alias}"
+run_installer "${success_alias}" progress "${test_tmp}/complete.progress" 0 \
   "${test_tmp}/success.pid" "${test_tmp}/success.term" "${output}"
 
 if [[ -e "${success_home}/installation-stage" \

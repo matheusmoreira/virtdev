@@ -61,7 +61,9 @@ host-supplied server identity. Choose 1–64 ASCII letters, digits, underscores
 or hyphens. `base`, `maintenance` and `firewall` remain reserved. Use
 `--` before positional names that start with a hyphen. The full path
 `STORE/projects/NAME/network.sock` must fit in 107 bytes after resolving
-the store root. Use a shorter name or store path if needed.
+the store root. Installation also needs room for
+`STORE/installation-stage/console.sock`. Use a shorter name or store path
+if needed.
 
 ### Templates and updates
 
