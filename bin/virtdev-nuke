@@ -136,7 +136,7 @@ require_projects_stopped() {
     || error 3 <<<'Could not completely enumerate projects; nuke was refused.'
   local project
   for project in "${nuke_projects[@]}"; do
-    if ! project_is_stopped "${project}"; then
+    if ! machine_is_stopped "${project}"; then
       error 4 <<MESSAGE
 Project virtual machine is running: ${project}
 Stop it with: virtdev-stop ${project}

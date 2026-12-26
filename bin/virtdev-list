@@ -56,8 +56,35 @@ done
 printf "%-${max_name}s %-5s %-15s %s\\n" 'PROJECT' 'PORT' 'STATUS' 'ZONE'
 printf "%-${max_name}s %-5s %-15s %s\\n" '-------' '----' '------' '----'
 
+# Query state and owner together. Missing units and incomplete replies
+# stay unknown, and a slow manager costs one timeout across the table.
 declare -A project_states=()
-project_load_state project_states "${projects[@]}"
+load_states() {
+  local name line output active='' description=''
+  local -a units=()
+  for name in "${projects[@]}"; do
+    project_states["${name}"]=unknown
+    units+=("virtdev-${name}.service")
+  done
+  output="$(timeout -k 1 3 systemctl --user show "${units[@]}" \
+    --property=Id --property=ActiveState --property=Description 2>/dev/null)" || return 0
+  name=''
+  while IFS= read -r line; do
+    case "${line}" in
+      Id=virtdev-*.service) name="${line#Id=virtdev-}"; name="${name%.service}" ;;
+      ActiveState=*) active="${line#ActiveState=}" ;;
+      Description=*) description="${line#Description=}" ;;
+      '')
+        if project_name_is_valid "${name}" && [[ -v project_states["${name}"] ]] \
+            && { [[ "${active}" == inactive ]] || machine_owned_invocation "${name}" "${description}" >/dev/null; }; then
+          project_states["${name}"]="$(machine_state_from_active "${active}")"
+        fi
+        name='' active='' description=''
+        ;;
+    esac
+  done <<< "${output}"$'\n'
+}
+load_states
 
 for project in "${projects[@]}"; do
 

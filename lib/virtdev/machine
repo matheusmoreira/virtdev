@@ -57,14 +57,19 @@ machine_owner() {
   printf 'virtdev-%s %s' "$1" "${digest%% *}"
 }
 
-machine_invocation() {
-  local description owner launch
+machine_owned_invocation() {
+  local description="$2" owner launch
   owner="$(machine_owner "$1")" || return 1
-  description="$(timeout -k 1 "${2:-3}" systemctl --user show "virtdev-$1" \
-    --property=Description --value 2>/dev/null)" || return 1
   launch="${description#"${owner} "}"
   [[ "${description}" == "${owner} ${launch}" && "${launch}" =~ ^[a-f0-9]{32}$ ]] || return 1
   printf '%s\n' "${launch}"
+}
+
+machine_invocation() {
+  local description
+  description="$(timeout -k 1 "${2:-3}" systemctl --user show "virtdev-$1" \
+    --property=Description --value 2>/dev/null)" || return 1
+  machine_owned_invocation "$1" "${description}"
 }
 
 machine_active_state() {
