@@ -912,6 +912,8 @@ case "${extract_status}" in
   *) error 14 <<<"Download archive extraction failed (exit ${extract_status})" ;;
 esac
 transfer_transaction_budget_checked 'download extraction'
+# Extraction is the last reader. Release the tar before making a stable copy.
+rm -f -- "${archive}"
 payload="${extract_directory}/payload"
 source_item="${payload}/item"
 [[ -d "${payload}" && ! -L "${payload}" \
@@ -1002,7 +1004,6 @@ transfer_du_value_checked stable_allocated "${stable_payload}" stable
 (( stable_allocated <= VIRTDEV_TRANSFER_MAX_ALLOCATED_BYTES )) \
   || error 11 <<<'Stable download exceeded its allocated-byte budget'
 
-rm -f -- "${archive}"
 # shellcheck disable=SC2034  # populated through mount_remove_tree nameref
 extract_mount=''
 extract_remove_status=0
