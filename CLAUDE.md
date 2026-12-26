@@ -70,6 +70,7 @@ Same error → same code, everywhere:
 | 103 | guest SSH host identity missing, corrupt, or unpublished | `ssh_host_identity_*` |
 | 104 | guest SSH transport marker missing or incompatible | `ssh_guest_contract_require` |
 | 105 | SSH config contains a forbidden client-identity directive | `ssh_config_require_safe` |
+| 106 | interrupted storage operation, inspect before retrying | `virtdev-store` |
 
 Per-command statuses should distinguish outcomes that require different
 recovery. Preserve the CLI status across optional cleanup.

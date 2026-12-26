@@ -62,7 +62,7 @@ class Store(unittest.TestCase):
             time.sleep(0.08)
         self.fail("clock did not advance")
 
-    def cli(self, *args, ok=True, **env):
+    def cli(self, *args, ok=True, status=None, **env):
         path = self.home / "bin"
         if not path.exists():
             path.mkdir()
@@ -70,6 +70,9 @@ class Store(unittest.TestCase):
         options = dict(os.environ, VIRTDEV_HOME=str(self.home), PATH=f"{path}:{os.environ['PATH']}")
         options.update(env)
         result = subprocess.run([ROOT / "bin/virtdev", *args], capture_output=True, text=True, env=options)
+        if status is not None:
+            self.assertEqual(result.returncode, status, (args, result.stderr))
+            return result.stderr
         self.assertEqual(result.returncode == 0, ok, (args, result.returncode, result.stderr))
         return result.stdout.strip()
 
@@ -267,7 +270,7 @@ class Store(unittest.TestCase):
         self.call("destroy", "demo", failure="Publication uncertain", LD_PRELOAD=self.fault("sync-fail"))
         firmware = self.home.parent / "code.fd"
         firmware.touch()
-        self.cli("start", "demo", ok=False, OVMF_CODE=str(firmware))
+        self.assertIn("committed", self.cli("start", "demo", status=106, OVMF_CODE=str(firmware)))
         self.assertFalse((self.vm.parent / ".demo.pending").exists())
         self.assertFalse((self.vm.parent / ".demo.stage").exists())
 
@@ -276,11 +279,23 @@ class Store(unittest.TestCase):
         self.call("destroy", "demo", failure="Publication uncertain", LD_PRELOAD=self.fault("sync-fail"))
         self.assertFalse(self.vm.exists())
         self.assertTrue((self.vm.parent / ".demo.stage").is_dir())
-        self.cli("destroy", "--yes", "demo", ok=False)
+        self.assertIn("committed", self.cli("destroy", "--yes", "demo", status=106))
         self.assertFalse((self.vm.parent / ".demo.pending").exists())
         self.assertFalse((self.vm.parent / ".demo.stage").exists())
         self.cli("restore", "demo", date)
         read(self.disk, 33)
+
+    def test_storage_status(self):
+        for args in [("clone", "missing", "new"), ("backup", "missing")]:
+            self.cli(*args, status=3)
+        self.cli("restore", "demo", "invalid", status=1)
+        date = self.capture()
+        self.cli("restore", "--replace", "demo", date, status=106,
+                 LD_PRELOAD=self.fault("sync-fail"))
+        self.assertIn("committed", self.cli("backup", "demo", status=106))
+        (self.vm / "guest-contract").unlink()
+        self.cli("clone", "demo", "new", status=104)
+        self.cli("backup", "demo", status=104)
 
     def test_short_journal_write(self):
         import resource

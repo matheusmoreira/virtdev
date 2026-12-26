@@ -117,7 +117,7 @@ absence. The mount-aware remover refuses to descend across mounts.
 After an interrupted operation, keep the entire parent directory intact.
 A subsequent operation on that target can prove the layout before or after
 rename, sync it, retire only the identified stage and report `unchanged` or
-`committed`. It stops after reconciliation. Inspect the reported target
+`committed`. It stops with status 106 after reconciliation. Inspect the reported target
 before deciding whether to repeat the requested operation. A second
 exchange would reverse a successful first exchange.
 

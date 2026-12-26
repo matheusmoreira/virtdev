@@ -145,6 +145,13 @@ the current pair during restore or flatten. Flatten dependent branches
 you want to keep before deleting a parent. Listing checks metadata.
 Restore verifies every file along the chosen branch.
 
+**Exit 106 means inspect the storage result before retrying.** A command
+can finish an interrupted publication, report `committed` or `unchanged`,
+and stop without doing the new work. Even `backup --list` can reconcile
+a pending date and remove its displaced files. To preserve recovery
+evidence, copy the entire stopped store before invoking commands.
+See [Publication and recovery](DESIGN.md#publication-and-recovery).
+
 After `destroy`, `backup --list`, `path NAME backups` and `restore` remain
 available. Any retained date reserves the name. Once the working VM and
 last backup are gone, the name is free. Host configuration follows the name

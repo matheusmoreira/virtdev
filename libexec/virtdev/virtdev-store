@@ -199,7 +199,10 @@ def remove(path):
 
 
 def publish(mode, source, target):
-    run(TOOLS / "virtdev-publish", mode, source, target)
+    try:
+        run(TOOLS / "virtdev-publish", mode, source, target)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        fail(106, f"Publication uncertain. Inspect {target} and {source} before retrying. {exc}")
 
 
 def identity(path):
@@ -218,6 +221,15 @@ def artifacts(target):
 
 
 def finish(target, *, recovering=False):
+    try:
+        result = reconcile(target)
+    except (ValueError, TypeError, OSError, subprocess.CalledProcessError) as exc:
+        fail(106, f"Inspect publication state for {target} before retrying. {exc}")
+    if recovering:
+        fail(106, f"Reconciled interrupted operation at {target}: {result}. Inspect before retrying.")
+
+
+def reconcile(target):
     stage, record = artifacts(target)
     before, after = json.loads(small(record))
     require(before != after and all(v is None or (isinstance(v, list) and len(v) == 2 and
@@ -237,15 +249,15 @@ def finish(target, *, recovering=False):
         sync(target.parent)
     record.unlink()
     sync(target.parent)
-    if recovering:
-        raise ValueError(f"Reconciled interrupted operation at {target}: {result}. Inspect before retrying.")
+    return result
 
 
 def pending(target):
     stage, record = artifacts(target)
     if obj(record):
         finish(target, recovering=True)
-    require(not obj(stage), f"Interrupted staging. Inspect and set aside {stage} before retrying.")
+    if obj(stage):
+        fail(106, f"Interrupted staging. Inspect and set aside {stage} before retrying.")
 
 
 def commit(target, *, replace=False, delete=False):
@@ -263,16 +275,11 @@ def commit(target, *, replace=False, delete=False):
         draft.rename(record)
     finally:
         draft.unlink(missing_ok=True)
-    try:
-        if delete:
-            publish("noreplace", target, stage)
-        else:
-            publish("exchange" if before else "noreplace", stage, target)
-        finish(target)
-    except (OSError, subprocess.CalledProcessError):
-        print(f"Publication uncertain. Preserve {target}, {stage} and {record}. Inspect before retrying.",
-              file=sys.stderr)
-        raise
+    if delete:
+        publish("noreplace", target, stage)
+    else:
+        publish("exchange" if before else "noreplace", stage, target)
+    finish(target)
 
 
 @contextlib.contextmanager
