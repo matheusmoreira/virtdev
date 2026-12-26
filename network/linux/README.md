@@ -322,9 +322,13 @@ unshare --user --map-root-user --net python3 -B network/tools/vm_smoke.py \
 Add `--ssh-idle-seconds 310` to verify that an authenticated command stays
 connected while quiet beyond the backend's 300-second TCP idle timeout, using
 the installed shared SSH transport. The option accepts 0–600 seconds and
-defaults to 0; the guest verification deadline grows with the requested wait.
+defaults to 0. The guest verification deadline grows with the requested wait.
+Run again with `python3 -OB` to exercise the optimized interpreter. The
+harness verifies a packet from its controlled TCP connection in the PCAP.
+It launches netexec directly in the private network namespace. The separate
+SSH transport tests exercise the user service and socket handoff.
 
-Use a memory-limited scope (384 MiB, no swap); the guest uses 224 MiB and one
+Allow space for a 512 MiB guest plus QEMU and archive construction. Use one
 vCPU. The fixture requires matching installed kernel/virtio modules, KVM, C
 compiler, zstd, iproute2, OpenSSH, curl and pacman. Its DNS/HTTP servers and link
 configuration exist only in the new network namespace. It downloads an inert

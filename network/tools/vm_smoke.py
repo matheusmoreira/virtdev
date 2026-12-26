@@ -6,6 +6,7 @@ import gzip
 import io
 import os
 import re
+import signal
 import socket
 import stat
 import struct
@@ -13,6 +14,11 @@ import subprocess
 import tarfile
 import threading
 import time
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--output', type=Path, required=True, help='private scratch directory outside the source tree')
@@ -58,7 +64,9 @@ def ssh_policy(script, *values):
          'vm-smoke', str(prefix), *values],
         env={**os.environ, 'VIRTDEV_HOME': str(run/'store')})
 
-host_key = Path(os.fsdecode(ssh_policy('ssh_host_identity_ensure smoke; ssh_host_identity_key smoke')))
+subprocess.run(['bash', '-euc', 'source "$1"; VIRTDEV_HOME="$2" fixture_identity smoke',
+                'smoke', source/'tests/support/store.bash', run/'store'], check=True)
+host_key = Path(os.fsdecode(ssh_policy('ssh_host_identity_require smoke; ssh_host_identity_key smoke')))
 
 # An inert real pacman package: one marker file, no scripts or dependencies.
 package = io.BytesIO()
@@ -97,7 +105,9 @@ def dns_service():
 def read_exact(peer, length):
     data = b''
     while len(data) < length:
-        block = peer.recv(length-len(data)); assert block; data += block
+        block = peer.recv(length-len(data))
+        require(block, 'incomplete DNS request')
+        data += block
     return data
 
 def dns_stream():
@@ -117,13 +127,17 @@ def http_service():
     peer, _ = http.accept()
     with peer:
         peer.settimeout(10); request = b''
-        while b'\r\n\r\n' not in request: request += peer.recv(4096); assert len(request) < 8192
-        assert request.startswith(b'GET /smoke.pkg.tar.zst ')
+        while b'\r\n\r\n' not in request:
+            block = peer.recv(4096)
+            require(block and len(request) + len(block) < 8192, 'invalid HTTP request')
+            request += block
+        require(request.startswith(b'GET /smoke.pkg.tar.zst '), 'incorrect package path')
         peer.sendall(f'HTTP/1.1 200 OK\r\nContent-Length: {len(pkg)}\r\nConnection: close\r\n\r\n'.encode() + pkg)
         counters['http'] += 1
 
 def echo_service():
-    data, peer = echo.recvfrom(65535); assert data == bytes(n % 251 for n in range(8192))
+    data, peer = echo.recvfrom(65535)
+    require(data == bytes(n % 251 for n in range(8192)), 'UDP payload mismatch')
     echo.sendto(bytes(b ^ 0x5a for b in data), peer); counters['udp_echo'] += 1
 
 def start_thread(fn):
@@ -171,42 +185,77 @@ entry('TRAILER!!!')
 del archive; gc.collect()
 processes=[]; files=[]
 def spawn(argv, log):
-    output=open(run/log,'wb'); files.append(output); child=subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT); processes.append(child); return child
+    output=open(run/log,'wb'); files.append(output); child=subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, start_new_session=True); processes.append(child); return child
 def ready(path, child):
     start=time.monotonic()
     while not path.exists():
-        assert child.poll() is None, 'child died before socket'; assert time.monotonic()-start < 5; time.sleep(.01)
+        require(child.poll() is None, 'child died before socket')
+        require(time.monotonic() - start < 5, 'socket readiness timeout')
+        time.sleep(.01)
 try:
-    monitor_path=run/'inspect.sock'; monitor=spawn(['python3','-B',str(source/'network/tools/inspect_packets.py'), '--socket',str(monitor_path),'--pcap',str(run/'capture.pcap')], 'inspection.log'); ready(monitor_path,monitor)
-    network_path=run/'network.sock'
+    monitor_path=run/'inspect.sock'; monitor=spawn(['python3','-B',str(prefix/'libexec/virtdev/virtdev-inspect-packets'), '--socket',str(monitor_path),'--pcap',str(run/'capture.pcap')], 'inspection.log'); ready(monitor_path,monitor)
     reserve=socket.socket(); reserve.bind(('127.0.0.1',0)); ssh_port=reserve.getsockname()[1]; reserve.close()
     supervisor=[str(prefix/'libexec/virtdev/virtdev-netexec'),'--runtime-dir',str(run),'--zone','full','--forward',str(ssh_port),'--inspect',str(monitor_path),'--']
-    device='virtio-net-pci,netdev=net0,host_mtu=1500'
-    for feature in ('csum','gso','host_tso4','host_tso6','host_ecn','host_ufo','host_uso','host_tunnel','host_tunnel_csum','guest_csum','guest_tso4','guest_tso6','guest_ecn','guest_ufo','guest_uso4','guest_uso6','guest_tunnel','guest_tunnel_csum','ctrl_guest_offloads'): device+=f',{feature}=off'
-    qemu=spawn([*supervisor,'qemu-system-x86_64','-enable-kvm','-cpu','host','-machine','q35','-m','224','-smp','1','-nodefaults','-no-reboot','-display','none','-serial','stdio','-monitor','none','-kernel','/boot/vmlinuz-linux','-initrd',str(here/'initramfs.cpio'),'-append','console=ttyS0 rdinit=/init panic=-1','-netdev',f'stream,id=net0,server=off,addr.type=unix,addr.path={network_path}','-device',device],'guest.log')
+    nic = ssh_policy('import qemu; declare -a nic=(); qemu_network_command nic "$1"; '
+                     'printf "%s\\0" "${nic[@]}"', str(run))
+    nic_args = [os.fsdecode(part) for part in nic.removesuffix(b'\0').split(b'\0')]
+    require(len(nic_args) == 4 and nic_args[0::2] == ['-netdev', '-device'] and
+            'ctrl_guest_offloads=off' in nic_args[3], 'unexpected NIC arguments')
+    qemu=spawn([*supervisor,'qemu-system-x86_64','-enable-kvm','-cpu','host','-machine','q35','-m','512','-smp','1','-nodefaults','-no-reboot','-display','none','-serial','stdio','-monitor','none','-kernel','/boot/vmlinuz-linux','-initrd',str(here/'initramfs.cpio'),'-append','console=ttyS0 rdinit=/init panic=-1',*nic_args],'guest.log')
     with listener.accept()[0] as peer:
         peer.settimeout(15); data=bytearray()
-        while block:=peer.recv(4096): data.extend(block); assert len(data)<=65536
-        assert data==bytes(n%251 for n in range(65536)); peer.sendall(bytes(b^0x5a for b in data)); peer.shutdown(socket.SHUT_WR)
+        while block := peer.recv(4096):
+            data.extend(block)
+            require(len(data) <= 65536, 'oversize TCP transfer')
+        require(data == bytes(n % 251 for n in range(65536)), 'TCP payload mismatch')
+        peer.sendall(bytes(b ^ 0x5a for b in data))
+        peer.shutdown(socket.SHUT_WR)
     transport = ssh_policy('declare -a transport=(); '
                            'ssh_transport_argv transport batch smoke "$1" "$2" /dev/null; '
                            'printf "%s\\0" "${transport[@]}"', str(run/'client-key'), str(ssh_port))
     ssh = [os.fsdecode(part) for part in transport.removesuffix(b'\0').split(b'\0')]
     command = f'sleep {args.ssh_idle_seconds}; printf ssh-verified > /ssh-ok'
+    # This network-only fixture owns a private network namespace and launches
+    # netexec directly. No systemd user manager or shared names exist here.
+    # test-ssh-transport separately exercises the live OpenSSH fd handoff.
+    ssh[1:1] = ['-oProxyCommand=none', '-oProxyUseFdpass=no']
     started = time.monotonic()
     subprocess.run([*ssh, '-o', 'ConnectTimeout=3', 'root@127.0.0.1', command],
                    check=True, timeout=args.ssh_idle_seconds + 15)
-    assert time.monotonic() - started >= args.ssh_idle_seconds
-    assert qemu.wait(timeout=30)==0; assert (run/'network.stopped').read_bytes() == (run/'network.owner').read_bytes()
-    monitor.send_signal(2); assert monitor.wait(timeout=3)==0
-    assert b'VIRTDEV_SMOKE_PASSED' in (run/'guest.log').read_bytes()
-    assert not errors, errors
-    assert all(counters.values()), counters
+    require(time.monotonic() - started >= args.ssh_idle_seconds, 'short SSH session')
+    require(qemu.wait(timeout=30) == 0, 'guest launch failed')
+    require((run/'network.stopped').read_bytes() == (run/'network.owner').read_bytes(),
+            'supervisor shutdown unconfirmed')
+    monitor.send_signal(signal.SIGINT)
+    require(monitor.wait(timeout=3) == 0, 'inspection failed')
+    require(b'VIRTDEV_SMOKE_PASSED' in (run/'guest.log').read_bytes(), 'guest checks failed')
+    require(not errors, errors)
+    require(all(counters.values()), counters)
+    capture = (run/'capture.pcap').read_bytes()
+    require(capture[:4] == b'\xd4\xc3\xb2\xa1', 'expected little-endian PCAP')
+    offset = 24
+    found = False
+    while offset < len(capture):
+        _, _, size, length = struct.unpack_from('<IIII', capture, offset)
+        offset += 16
+        require(size == length and 14 <= size <= 1514 and offset+size <= len(capture),
+                'invalid captured Ethernet frame')
+        frame = capture[offset:offset+size]
+        if frame[12:14] == b'\x08\x00' and frame[23:24] == b'\x06' and frame[30:34] == socket.inet_aton('192.0.2.1'):
+            tcp = 14 + 4 * (frame[14] & 15)
+            found |= frame[tcp+2:tcp+4] == struct.pack('!H', port)
+        offset += size
+    require(found, 'expected guest TCP connection missing from capture')
     print('PASS: DHCP, SLAAC, real SSH, dual-stack ping/refusal/MTU errors, 65536 TCP bytes, 8192 fragmented UDP bytes, IPv6-only DNS with TCP fallback, IPv6 HTTP package download and pacman install', counters, 'SSH quiet seconds:', args.ssh_idle_seconds, 'logs:',run)
 finally:
     stopped.set()
     for child in reversed(processes):
-        if child.poll() is None: child.kill()
-        child.wait()
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.wait(timeout=3)
     for sock in (listener,http,echo,dns_udp,dns_tcp): sock.close()
     for file in files: file.close()
