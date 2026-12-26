@@ -32,6 +32,17 @@ fi
   [[ "${VIRTDEV_MACHINE_RUNTIME_DIR}" == "$(realpath -e "${VIRTDEV_HOME}/projects/probe")" ]]
 )
 
+(
+  mkdir "${VIRTDEV_HOME}/projects/-x"
+  status=0
+  SYSTEMCTL_ACTIVE_STATE=inactive "${repository}/bin/virtdev-port" -- -x \
+    >"${test_tmp}/port" 2>&1 || status=$?
+  [[ "${status}" == 4 ]]
+  grep -Fq 'virtdev status -- -x' "${test_tmp}/port"
+  [[ "$(SYSTEMCTL_ACTIVE_STATE=inactive "${repository}/bin/virtdev-status" -- -x)" == stopped ]]
+  rmdir "${VIRTDEV_HOME}/projects/-x"
+)
+
 expect_missing_path_resource() {
   local -r target="${1}" resource="${2}"
   local status=0

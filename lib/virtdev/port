@@ -135,7 +135,7 @@ port_require_live() {
     if [[ -n "${3:-}" ]] && (( BASH_MONOSECONDS >= $3 )); then return 124; fi
     error 4 <<MESSAGE
 Could not confirm a running VM owned by this store: $2
-Check its state with: virtdev status $2
+Check its state with: virtdev status -- $2
 MESSAGE
   fi
   export _VIRTDEV_CONNECT_LAUNCH="${launch}"
