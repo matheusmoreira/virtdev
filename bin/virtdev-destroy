@@ -38,8 +38,10 @@ project="${1}"
 store_name "${project}"
 lock_acquire
 lock_machine "${project}"
-project_require_ordinary "${project}"
 store_require_stopped "${project}"
+# A committed rename can leave only the journal and displaced directory.
+store_run check-destroy "${project}"
+project_require_ordinary "${project}"
 project_directory="${VIRTDEV_HOME}/projects/${project}"
 
 printf >&2 'This will permanently delete:\n\n'

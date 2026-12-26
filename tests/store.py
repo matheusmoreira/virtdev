@@ -263,6 +263,17 @@ class Store(unittest.TestCase):
         run("cc", "-shared", "-fPIC", "-o", library, ROOT / f"tests/support/publish-{source}.c")
         return str(library)
 
+    def test_interrupted_destroy(self):
+        date = self.capture()
+        self.call("destroy", "demo", failure="Publication uncertain", LD_PRELOAD=self.fault("sync-fail"))
+        self.assertFalse(self.vm.exists())
+        self.assertTrue((self.vm.parent / ".demo.stage").is_dir())
+        self.cli("destroy", "--yes", "demo", ok=False)
+        self.assertFalse((self.vm.parent / ".demo.pending").exists())
+        self.assertFalse((self.vm.parent / ".demo.stage").exists())
+        self.cli("restore", "demo", date)
+        read(self.disk, 33)
+
     def test_interrupted_restore(self):
         date = self.capture()
         fill(self.disk, 88)

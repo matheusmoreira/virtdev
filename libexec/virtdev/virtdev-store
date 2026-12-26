@@ -508,10 +508,11 @@ def main(home, action, name, *args):
     elif action == "start":
         check_project(target)
         vm(target, name, check=False)
-    elif action == "destroy":
+    elif action in {"check-destroy", "destroy"}:
         check_project(target, discard=True)
         inventory(history)
-        commit(target, delete=True)
+        if action == "destroy":
+            commit(target, delete=True)
     elif action == "nuke-check":
         require(not obj(home / "backups") and not obj(home / "installation-stage"),
                 "Legacy snapshots or unfinished installation. Preserve the store.")
