@@ -261,8 +261,9 @@ def pending(target):
     stage, record = artifacts(target)
     if obj(record):
         finish(target, recovering=True)
-    if obj(stage):
-        fail(106, f"Interrupted staging. Inspect and set aside {stage} before retrying.")
+    for unfinished in (stage, record.with_suffix(".draft")):
+        if obj(unfinished):
+            fail(106, f"Interrupted staging. Inspect and set aside {unfinished} before retrying.")
 
 
 def commit(target, *, replace=False, delete=False):
@@ -382,10 +383,10 @@ def inventory(history, *, recover=True):
     for day in sorted(directory(history).iterdir()):
         check_date(day.name + "/00-00-00")
         for entry in directory(day).iterdir():
-            match = re.fullmatch(r"\.([0-9]{2}-[0-9]{2}-[0-9]{2})\.pending", entry.name)
+            match = re.fullmatch(r"\.([0-9]{2}-[0-9]{2}-[0-9]{2})\.(pending|stage|draft)", entry.name)
             if match:
                 require(recover, f"Pending archive change at {entry}")
-                finish(day / match[1], recovering=True)
+                pending(day / match[1])
         for entry in sorted(day.iterdir()):
             date = f"{day.name}/{entry.name}"
             records[date] = read_point(history, date)

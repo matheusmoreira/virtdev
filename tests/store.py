@@ -319,6 +319,25 @@ class Store(unittest.TestCase):
         self.cli("clone", "demo", "new", status=104)
         self.cli("backup", "demo", status=104)
 
+    def test_unfinished_staging(self):
+        draft = self.vm.parent / ".demo.draft"
+        draft.write_bytes(b"[")
+        self.assertIn(str(draft), self.cli("destroy", "--yes", "demo", status=106))
+        self.assertEqual(draft.read_bytes(), b"[")
+        self.assertTrue(self.vm.exists())
+        draft.unlink()
+
+        day = self.archive / "2026-01-01"
+        day.mkdir(parents=True)
+        stage = day / ".01-02-03.stage"
+        draft = day / ".01-02-03.draft"
+        stage.mkdir()
+        draft.write_bytes(b"[")
+        self.assertIn(str(stage), self.cli("backup", "--list", "demo", status=106))
+        stage.rmdir()
+        self.assertIn(str(draft), self.cli("backup", "demo", status=106))
+        self.assertEqual(draft.read_bytes(), b"[")
+
     def test_short_journal_write(self):
         import resource
 
