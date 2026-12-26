@@ -35,7 +35,7 @@ compiled_helpers := libexec/virtdev/virtdev-copy-tree \
 network_helper := libexec/virtdev/virtdev-net
 inspection_helper := libexec/virtdev/virtdev-inspect-packets
 private_scripts := libexec/virtdev/virtdev-netexec libexec/virtdev/virtdev-stop-acpi \
-	libexec/virtdev/virtdev-rsync-ssh \
+	libexec/virtdev/virtdev-connect libexec/virtdev/virtdev-rsync-ssh \
 	libexec/virtdev/virtdev-vfio libexec/virtdev/virtdev-store
 libraries := $(wildcard lib/virtdev/*)
 iso_scripts := iso/profiledef.sh \

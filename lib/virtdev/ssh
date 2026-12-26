@@ -172,7 +172,12 @@ ssh_transport_argv() {
   __ssh_transport_alias="$(ssh_host_identity_alias \
     "${__ssh_transport_project}")" || return 2
 
+  export _VIRTDEV_CONNECT="${virtdev_libexec_directory}/virtdev-connect"
+  export _VIRTDEV_CONNECT_HOME="${VIRTDEV_HOME}"
+  export _VIRTDEV_CONNECT_NAME="${__ssh_transport_project}"
+  export _VIRTDEV_CONNECT_PORT="${__ssh_transport_port}"
   local -n __ssh_transport_output="${__ssh_transport_output_name}"
+  # shellcheck disable=SC2016  # expanded by the OpenSSH proxy shell
   __ssh_transport_output=(
     ssh
     -F "${__ssh_transport_config}"
@@ -182,8 +187,8 @@ ssh_transport_argv() {
     -o HostName=127.0.0.1
     -o AddressFamily=inet
     -o CanonicalizeHostname=no
-    -o ProxyCommand=none
-    -o ProxyJump=none
+    -o 'ProxyCommand="$_VIRTDEV_CONNECT"'
+    -o ProxyUseFdpass=yes
     -o IdentitiesOnly=yes
     -o IdentityAgent=none
     -o PKCS11Provider=none
@@ -293,6 +298,7 @@ ssh_poll_until_ready() {
     fi
     if [[ -z "${instance}" ]]; then
       instance="${current}"
+      export _VIRTDEV_CONNECT_LAUNCH="${instance}"
       ssh_transport_argv ssh_argv poll "${project}" "${key}" "${port}" /dev/null 3 || return 1
     fi
     remaining=$(( ssh_poll_deadline - BASH_MONOSECONDS ))

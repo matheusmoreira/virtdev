@@ -18,7 +18,7 @@ PATH="${test_tmp}:${PATH}" "${repository}/bin/virtdev" --help > "${test_tmp}/hel
 for command in start stop backup gpu clone install restore; do
   [[ "$(grep -Ec "^  ${command}$" "${test_tmp}/help")" == 1 ]]
 done
-for helper in archive-gate copy-tree exchange file-state net netexec inspect-packets publish remove-tree stop-acpi vfio store rsync-ssh \
+for helper in archive-gate connect copy-tree exchange file-state net netexec inspect-packets publish remove-tree stop-acpi vfio store rsync-ssh \
   create detach generation maintain move recreate seal stale upgrade; do
   if grep -Eq "^  ${helper}$" "${test_tmp}/help"; then
     printf 'private helper was advertised: %s\n' "${helper}" >&2
@@ -33,7 +33,7 @@ PATH="${test_tmp}:${PATH}" "${repository}/bin/virtdev" \
 [[ "$(< "${apply_patch_marker}")" == 'one two' ]]
 
 rm -f -- "${apply_patch_marker}"
-for helper in archive-gate copy-tree exchange file-state net netexec inspect-packets publish remove-tree stop-acpi vfio store rsync-ssh \
+for helper in archive-gate connect copy-tree exchange file-state net netexec inspect-packets publish remove-tree stop-acpi vfio store rsync-ssh \
   create detach generation maintain move recreate seal stale upgrade; do
   ln -s "${extension}" "${test_tmp}/virtdev-${helper}"
   status=0

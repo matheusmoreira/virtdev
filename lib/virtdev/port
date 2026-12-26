@@ -125,6 +125,9 @@ port_live() {
 
 port_require_live() {
   local value
+  local launch
+  launch="$(machine_invocation "$2")" || error 4 <<<"Cannot establish VM owner: $2"
+  export _VIRTDEV_CONNECT_LAUNCH="${launch}"
   machine_is_running "$2" || error 4 <<<"VM is not running in this store: $2"
   port_require value "$2"
   port_live "$2" "${value}" >/dev/null || error 87 <<<"SSH backend is offline: $2"

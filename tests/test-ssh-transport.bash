@@ -58,13 +58,14 @@ assert_argv() {
 
 alpha_known="$(ssh_host_identity_known_hosts alpha)"
 alpha_alias="$(ssh_host_identity_alias alpha)"
+# shellcheck disable=SC2016  # literal proxy command
 declare -a expected_base=(
   ssh -F /dev/null -i "${VIRTDEV_SSH_KEY}" -o CertificateFile=none -p 2222
   -o HostName=127.0.0.1
   -o AddressFamily=inet
   -o CanonicalizeHostname=no
-  -o ProxyCommand=none
-  -o ProxyJump=none
+  -o 'ProxyCommand="$_VIRTDEV_CONNECT"'
+  -o ProxyUseFdpass=yes
   -o IdentitiesOnly=yes
   -o IdentityAgent=none
   -o PKCS11Provider=none
@@ -215,6 +216,10 @@ if (( ! sshd_ready )); then
   exit 1
 fi
 
+fixture_endpoint alpha "${live_port}"
+export _VIRTDEV_CONNECT_LAUNCH=11111111111111111111111111111111
+export SYSTEMCTL_ACTIVE_STATE=active
+export PATH="${repository}/tests/fixtures:${PATH}"
 declare -a live_argv=()
 ssh_transport_argv live_argv batch alpha "${VIRTDEV_SSH_KEY}" \
   "${live_port}" /dev/null
@@ -247,7 +252,11 @@ if (( status != 0 )) || [[ "${poll_input_record}" != preserved ]]; then
   exit 1
 fi
 
-fixture_endpoint alpha "${live_port}"
+if SYSTEMCTL_LAUNCH=22222222222222222222222222222222 \
+    "${live_argv[@]}" "$(id -un)@127.0.0.1" true 2>/dev/null; then
+  printf 'Accepted a different VM launch at the same port\n' >&2
+  exit 1
+fi
 live_config_home="${test_tmp}/live-config"
 mkdir -p "${live_config_home}"
 remote_marker="${test_tmp}/remote-command-executed"
@@ -344,7 +353,7 @@ grep -Fqx 'passwordauthentication no' <<< "${effective}"
 grep -Fqx 'kbdinteractiveauthentication no' <<< "${effective}"
 grep -Fqx 'gssapiauthentication no' <<< "${effective}"
 grep -Fqx 'hostbasedauthentication no' <<< "${effective}"
-if grep -Eq '^proxy(command|jump) ' <<< "${effective}"; then
+if grep -Eq '^proxyjump |/usr/bin/false|attacker.example'  <<< "${effective}"; then
   printf 'configured proxy escaped the fixed loopback transport\n' >&2
   exit 1
 fi

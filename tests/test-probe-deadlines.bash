@@ -48,6 +48,10 @@ printf '%s\n' \
 chmod +x "${fixture_bin}/ssh"
 
 export SSH_PROBE_ARGS="${ssh_args}"
+# Start the one-second case at a full monotonic tick. Otherwise preparing
+# the key can legitimately consume the entire partial first second.
+tick=${BASH_MONOSECONDS}
+while (( BASH_MONOSECONDS == tick )); do sleep 0.01; done
 started=${BASH_MONOSECONDS}
 status=0
 SYSTEMCTL_ACTIVE_STATE=active \
@@ -65,7 +69,6 @@ if [[ ! -s "${ssh_args}" ]] \
   exit 1
 fi
 
-unit_state_file="${test_tmp}/unit.state"
 # Reuse identity preparation across attempts, and reject a changed launch
 # even if the replacement advertises the very same loopback port.
 export PROBE_COUNT="${test_tmp}/count" KEY_COUNT="${test_tmp}/key-count"
