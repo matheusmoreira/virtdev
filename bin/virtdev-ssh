@@ -231,7 +231,7 @@ if (( ${#remote_command[@]} )); then
   ssh_remote_command_encode remote_command_encoded "${remote_command[@]}"
   ssh_argv+=("${remote_command_encoded}")
 fi
-if [[ "$(machine_invocation "${project}")" != "${instance}" ]] \
+if [[ "$(machine_running_invocation "${project}")" != "${instance}" ]] \
     || ! port_live "${project}" "${port}" >/dev/null; then
   error 4 <<<"VM or SSH endpoint changed while preparing the session: ${project}"
 fi

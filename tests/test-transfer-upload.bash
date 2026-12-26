@@ -48,6 +48,10 @@ run_upload() {
 
 printf 'payload\n' > "${test_tmp}/source with spaces"
 argv_file="${test_tmp}/rsync.argv"
+status=0
+run_upload VIRTDEV_TRANSFER_TIMEOUT=1 SYSTEMCTL_SHOW_DELAY=4 RSYNC_ARGV_FILE="${argv_file}" \
+  >"${test_tmp}/slow-manager" 2>&1 || status=$?
+[[ "${status}" == 12 && ! -e "${argv_file}" ]]
 # A local preflight failure must reach the caller before rsync can write.
 for part in guest-contract ssh-host/known_hosts; do
   required="${virtdev_home}/projects/probe/${part}"

@@ -85,6 +85,9 @@ if [[ " $* " == *" show "* ]]; then
     fi
   }
   if (( ! systemctl_wants_id )) && [[ " $* " == *" --property=Description "* ]]; then
+    if (( systemctl_wants_active_state )); then
+      printf 'ActiveState=%s\nDescription=' "${state}"
+    fi
     show_description "$3"
   elif (( systemctl_wants_exec_main_status )); then
     printf '%s\n' "${SYSTEMCTL_EXEC_MAIN_STATUS:-0}"

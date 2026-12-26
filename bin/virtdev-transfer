@@ -140,8 +140,10 @@ validate_project_name "${project}"
 
 project_require "${project}"
 
+transfer_deadline=$(( BASH_MONOSECONDS + VIRTDEV_TRANSFER_TIMEOUT ))
 port=""
-port_require_live port "${project}"
+port_require_live port "${project}" "${transfer_deadline}" \
+  || error 12 <<<'Transfer deadline expired while checking the VM endpoint.'
 
 src_is_remote=0
 dest_is_remote=0
@@ -166,7 +168,6 @@ MESSAGE
 fi
 
 remote="dev@127.0.0.1"
-transfer_deadline=$(( BASH_MONOSECONDS + VIRTDEV_TRANSFER_TIMEOUT ))
 readonly transfer_cleanup_grace=2
 readonly transfer_cleanup_kill_after=1
 readonly transfer_publication_not_started=200
@@ -655,7 +656,8 @@ effective_archive_limit=$(( available_bytes - transfer_free_space_reserve ))
 remote_tar=$'set -euo pipefail\nIFS= read -r -d "" path || exit 64\ntrailing=0\nif [[ "${path}" != / && "${path}" == */ ]]; then\n  trailing=1\n  while [[ "${path}" != / && "${path}" == */ ]]; do path="${path%/}"; done\nfi\n[[ "${path}" != / ]] || exit 65\nbase="${path##*/}"\nparent="${path%/*}"\n[[ -n "${parent}" ]] || parent=/\n[[ -n "${base}" && "${base}" != . && "${base}" != .. ]] || exit 65\ncd -- "${parent}" || exit 66\n[[ -e "${base}" || -L "${base}" ]] || exit 67\nif (( trailing )) && { [[ ! -d "${base}" ]] || [[ -L "${base}" ]]; }; then exit 68; fi\nif [[ ! -d "${base}" && ! -f "${base}" && ! -L "${base}" ]]; then exit 69; fi\nprintf "%s\\0" "${base}" | /usr/bin/tar --create --file=- --one-file-system --null --verbatim-files-from --files-from=- --transform="flags=rh;s,^[^/]*,payload/item,"'
 
 declare -a download_argv=()
-ssh_transport_argv download_argv batch "${project}" "${VIRTDEV_SSH_KEY}" "${port}" /dev/null
+ssh_transport_argv download_argv batch "${project}" "${VIRTDEV_SSH_KEY}" "${port}" /dev/null \
+  "${transfer_deadline}" || error 12 <<<'Download deadline expired while checking SSH identity.'
 download_command=''
 ssh_remote_command_encode download_command bash -c "${remote_tar}"
 remaining=''

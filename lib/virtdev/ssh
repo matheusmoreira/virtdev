@@ -150,7 +150,8 @@ ssh_transport_argv() {
   port_is_valid "${__ssh_transport_port}" || return 2
 
   case "${__ssh_transport_mode}" in
-    interactive|batch) (( $# == 6 )) || return 2 ;;
+    interactive) (( $# == 6 )) || return 2 ;;
+    batch) ;;
     poll)
       (( $# == 7 )) || return 2
       integer_is_bounded_positive "${__ssh_transport_timeout}" 86400 || return 2
@@ -158,8 +159,13 @@ ssh_transport_argv() {
     *) return 2 ;;
   esac
 
+  local identity_deadline=""
+  case "${__ssh_transport_mode}" in
+    batch) identity_deadline="${7:-}" ;;
+    poll) identity_deadline="${ssh_poll_deadline:-}" ;;
+  esac
   ssh_require_identity "${__ssh_transport_project}" "${__ssh_transport_key}" \
-    "${ssh_poll_deadline:-}" || return $?
+    "${identity_deadline}" || return $?
   ssh_config_require_safe "${__ssh_transport_config}"
 
   local __ssh_transport_known_hosts __ssh_transport_known_hosts_option \

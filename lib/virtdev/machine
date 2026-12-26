@@ -72,6 +72,22 @@ machine_invocation() {
   machine_owned_invocation "$1" "${description}"
 }
 
+# Check both properties in one manager reply. A separate owner lookup
+# could refer to a different launch and would consume another timeout.
+machine_running_invocation() {
+  machine_target_resolve "$1" || return $?
+  local response line active='' description=''
+  response="$(timeout -k 1 "${2:-3}" systemctl --user show "${VIRTDEV_MACHINE_UNIT}" \
+    --property=ActiveState --property=Description 2>/dev/null)" || return $?
+  while IFS= read -r line; do
+    case "${line}" in
+      ActiveState=*) active="${line#ActiveState=}" ;;
+      Description=*) description="${line#Description=}" ;;
+    esac
+  done <<< "${response}"
+  [[ "${active}" == active ]] && machine_owned_invocation "$1" "${description}"
+}
+
 machine_active_state() {
   machine_target_resolve "$1" || return $?
   local state

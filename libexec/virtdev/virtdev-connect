@@ -8,8 +8,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../lib/virtdev/import
 import lock port
 name="${_VIRTDEV_CONNECT_NAME:?}"
 lock_connection "${name}"
-machine_is_running "${name}"
-[[ "$(machine_invocation "${name}")" == "${_VIRTDEV_CONNECT_LAUNCH:?}" ]]
+[[ "$(machine_running_invocation "${name}")" == "${_VIRTDEV_CONNECT_LAUNCH:?}" ]]
 port_live "${name}" "${_VIRTDEV_CONNECT_PORT:?}" >/dev/null
 exec /usr/bin/python3 -I -c '
 import socket, sys
