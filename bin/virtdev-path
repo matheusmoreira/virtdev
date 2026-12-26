@@ -39,7 +39,6 @@ store_name "${project}"
 dir="${VIRTDEV_HOME}/projects/${project}"
 case "${resource}" in
   backups)
-    lock_acquire
     store_run path "${project}" || error 4 <<<"Backup directory unavailable: ${project}"
     exit 0
     ;;

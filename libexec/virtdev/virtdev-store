@@ -179,8 +179,13 @@ def copy_file(src, dest):
     require(not src.samefile(dest), f"Shared writable file: {dest}")
 
 
-def compare(src, dest, expected_size, backing=None):
-    require(disk_size(dest, backing) == expected_size, f"Virtual size mismatch: {dest}")
+def verify_copy(source, stage, name, sizes):
+    require(verify_stage(stage, name) == sizes, f"Virtual size mismatch: {stage}")
+    for disk in DISKS:
+        compare(source / disk, stage / disk)
+
+
+def compare(src, dest):
     run("qemu-img", "compare", "-q", "-f", "qcow2", "-F", "qcow2", src, dest)
 
 
@@ -327,10 +332,9 @@ def clone(src, target):
     with staging(target) as stage:
         for disk in DISKS:
             copy_file(src / disk, stage / disk)
-            compare(src / disk, stage / disk, sizes[disk])
         copy_metadata(src, stage, clone=True)
         key_state(stage, target.name, create=True)
-        verify_stage(stage, target.name)
+        verify_copy(src, stage, target.name, sizes)
 
 
 def digest(path):
@@ -408,12 +412,12 @@ def check_edges(history, record, *, contents):
         require(size == record["sizes"][disk], f"Wrong virtual size: {folder / disk}")
 
 
-def chain(history, date):
+def chain(history, date, limit=MAX_DEPTH):
     # Follow only recorded, strictly older dates. Check the actual qcow2
     # edges of each ancestor before reading through it from a child.
     points = []
     while date:
-        require(len(points) < MAX_DEPTH, f"Archive exceeds {MAX_DEPTH} images per chain")
+        require(len(points) < limit, "Chain limit reached. Use --full or --flatten.")
         check_date(date)
         directory(history / date[:10])
         pending(history / date)
@@ -435,9 +439,8 @@ def capture(history, source, mode):
     if records and mode != "full":
         choices = [d for d, point in records.items() if mode == "incremental" or not point["parent"]]
         require(choices, "Missing full backup")
-        points = chain(history, max(choices))
-        require(len(points) < MAX_DEPTH, "Chain limit reached. Use --full or --flatten.")
-        parent = points[0]
+        # Reserve a slot for this capture before hashing any ancestor.
+        parent = chain(history, max(choices), MAX_DEPTH - 1)[0]
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d/%H-%M-%S")
     require(not records or date > max(records), "UTC clock has not advanced past the latest backup. Retry later.")
     history.mkdir(exist_ok=True)
@@ -454,7 +457,8 @@ def capture(history, source, mode):
                 run("qemu-img", "rebase", "-q", "-f", "qcow2", "-B", "qcow2", "-b", backing, dest)
             else:
                 convert(src, dest)
-            compare(src, dest, sizes[disk], backing)
+            require(disk_size(dest, backing) == sizes[disk], f"Virtual size mismatch: {dest}")
+            compare(src, dest)
         copy_metadata(source, stage)
         record_point(stage, history.name, date, sizes, parent)
     print(date)
@@ -482,9 +486,8 @@ def materialize(history, date, target, *, flatten=False, replace=False):
     with staging(target, replace=exists) as stage:
         for disk in DISKS:
             convert(source / disk, stage / disk)
-            compare(source / disk, stage / disk, point["sizes"][disk])
         copy_metadata(source, stage)
-        verify_stage(stage, history.name)
+        verify_copy(source, stage, history.name, point["sizes"])
         if flatten:
             record_point(stage, history.name, date, point["sizes"], capture_id=point["id"])
 

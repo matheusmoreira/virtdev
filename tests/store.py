@@ -171,6 +171,24 @@ class Store(unittest.TestCase):
         self.call("destroy", "demo")
         self.call("admit", "demo")
 
+    def test_chain_limit_precedes_disk_reads(self):
+        # Only metadata is present. Walking 32 dates is enough to reject
+        # an extension. Restoring the same branch must reach disk validation.
+        date = self.capture()
+        base = self.archive / date
+        point = json.loads((base / "point.json").read_text())
+        for i in range(32):
+            current = f"2001-01-01/00-00-{i:02}"
+            point.update(date=current, parent=point["date"] if i else None,
+                         parent_id=point["id"] if i else None, id=f"{i:032x}")
+            dest = self.archive / current
+            dest.mkdir(parents=True)
+            (dest / "point.json").write_text(json.dumps(point))
+        # Keep the genuine capture outside this synthetic history.
+        base.rename(self.home / "saved")
+        self.call("incremental", "demo", failure="Chain limit")
+        self.call("restore", "demo", current, "replace", failure="Unexpected archive members")
+
     def test_changed_parent(self):
         a = self.capture()
         fill(self.vm / "home.qcow2", 66)
