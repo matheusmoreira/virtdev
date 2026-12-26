@@ -180,6 +180,8 @@ if [[ "${supplied_public}" != "${private_public}" ]]; then
   error 16 <<<"SSH public key does not match its private key: '${public_key}'"
 fi
 
+# Protect the ISO and the shared writable pacman cache through child exit.
+lock_acquire_cache
 if [[ ! -f "${VIRTDEV_ISO}" ]]; then
   error 3 <<<"ISO not found: '${VIRTDEV_ISO}'"
 fi

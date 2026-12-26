@@ -143,7 +143,9 @@ firmware. A successful check cannot establish device reset behavior or
 guest driver compatibility. See [GPU setup](README.md#dedicated-gpu).
 
 The exclusive canonical store lock covers admission through publication.
-Cache and canonical transfer-target locks are separate. Lock collisions
+Install holds the cache lock from ISO checks through teardown so another
+store cannot delete the shared pacman cache mid-install. Transfer targets
+have separate locks. Lock collisions
 fail immediately with 75. VM operations also take per-user name locks
 under `/run/user/UID/virtdev/units`. This namespace stays fixed across
 store paths and configurable lock directories. Long conversions can

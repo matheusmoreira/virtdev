@@ -54,6 +54,19 @@ run_installer() {
     "${repository}/bin/virtdev-install" probe >"${output}" 2>&1
 }
 
+# Another store owns this cache. Do not inherit its lock descriptor.
+(
+  export VIRTDEV_CACHE="${test_tmp}/cache"
+  # shellcheck disable=SC1090
+  source "${repository}/lib/virtdev/import"
+  import lock
+  lock_acquire_cache
+  status=0
+  run_installer "${test_tmp}/busy-home" stuck /dev/null 0 \
+    "${test_tmp}/busy.pid" "${test_tmp}/busy.term" "${test_tmp}/busy.out" 8>&- || status=$?
+  [[ "${status}" == 75 && ! -e "${test_tmp}/busy.pid" ]]
+)
+
 stuck_home="${test_tmp}/stuck-home"
 stuck_pid="${test_tmp}/stuck.pid"
 stuck_term="${test_tmp}/stuck.term"
@@ -76,7 +89,7 @@ if kill -0 "$(< "${stuck_pid}")" 2>/dev/null; then
   printf 'installer left QEMU alive after timeout cleanup\n' >&2
   exit 1
 fi
-if [[ -e "${stuck_home}/installation-stage" ]]; then
+if [[ -e "${stuck_home}/installation-stage" || -e "${stuck_home}/projects/probe" ]]; then
   printf 'installer removed paths before child death or retained dead-child staging\n' >&2
   exit 1
 fi
@@ -120,7 +133,7 @@ status=0
 wait "${installer_pid}" || status=$?
 installer_pid=''
 if (( status != 143 )) || kill -0 "$(< "${late_pid}")" 2>/dev/null \
-    || [[ -e "${late_home}/installation-stage" ]]; then
+    || [[ -e "${late_home}/installation-stage" || -e "${late_home}/projects/late" ]]; then
   printf 'late TERM interrupted installer cleanup (status %d)\n' \
     "${status}" >&2
   cat "${late_output}" >&2
@@ -134,7 +147,7 @@ run_installer "${legacy_home}" progress "${test_tmp}/legacy.progress" 0 \
   "${test_tmp}/legacy.pid" "${test_tmp}/legacy.term" "${output}" || status=$?
 if (( status != 10 )) \
     || ! grep -Fq 'installer did not advertise ssh-host-identity=1' "${output}" \
-    || [[ -e "${legacy_home}/installation-stage" ]]; then
+    || [[ -e "${legacy_home}/installation-stage" || -e "${legacy_home}/projects/probe" ]]; then
   printf 'installer accepted a guest without the current SSH contract\n' >&2
   cat "${output}" >&2
   exit 1
@@ -157,7 +170,7 @@ if ! grep -Fq 'supervisor exit status 42' "${output}"; then
   cat "${output}" >&2
   exit 1
 fi
-if [[ -e "${failed_home}/installation-stage" ]]; then
+if [[ -e "${failed_home}/installation-stage" || -e "${failed_home}/projects/probe" ]]; then
   printf 'failed clean-termination check preserved an accepted installation\n' >&2
   exit 1
 fi
@@ -236,6 +249,7 @@ if (( status != 10 )); then
   exit 1
 fi
 
+[[ ! -e "${special_home}/projects/probe" ]]
 mapfile -d '' -t install_argv < "${special_argv_file}"
 assert_install_pair() {
   local -r expected_option="${1}" expected_value="${2}"
