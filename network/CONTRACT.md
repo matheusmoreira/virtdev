@@ -1,7 +1,7 @@
 # Replacement network contract
 
 This file defines the behavior the freestanding Rust backend must preserve
-for the rootless backend used by project, maintenance and installer VMs.
+for the rootless backend used by ordinary and installer VMs.
 The implementation replaces passt and host nftables rules with per-VM admission.
 
 ## Finished replacement scope
@@ -30,7 +30,7 @@ reassembly/reply fragmentation and ICMP unreachable/MTU errors. DNS uses the
 ordinary UDP/TCP policy, including truncated-response TCP fallback.
 
 `virtdev-netexec` supervises the backend and QEMU through inherited-pipe
-readiness. Project and maintenance launches require live backend proof before
+readiness. Normal VM launches require live backend proof before
 publishing SSH readiness. Installer cleanup also requires child-reaping proof.
 `virtdev status` and `virtdev list` expose `running-offline` after backend death.
 Packet inspection is available through `virtdev inspect` and launch `--inspect`.

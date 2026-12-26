@@ -1,18 +1,15 @@
 # virtdev — project guide
 
-`virtdev` is a per-project VM orchestrator built on KVM/QEMU. Each project gets
-an isolated Arch Linux VM derived from a sealed base via qcow2 deltas. The
-goal is hypervisor-level isolation between development environments as a
-defense against supply-chain attacks (npm, etc.). Implemented as a set of
-bash scripts in `bin/` with shared helpers in `lib/virtdev/`.
+Each named KVM/QEMU guest owns a pair of standalone disks. Thin images are
+confined to the offline backup archive. See `README.md` for examples,
+`DESIGN.md` for invariants and `MIGRATION.md` for the legacy transition.
 
 ## Where to look first
 
 | For | Read |
 |---|---|
 | User workflow, command reference, env vars | `README.md` |
-| Architecture, threat model, lifecycle, qcow2 inheritance, locking model, ssh hardening, known limitations | `DESIGN.md` |
-| Design specs for in-progress work | `docs/superpowers/specs/` (often untracked while in development) |
+| Architecture, threat model, lifecycle, archive dependencies, locking model, ssh hardening, known limitations | `DESIGN.md` |
 | Implementation | `bin/virtdev-*` |
 | Shared bash helpers | `lib/virtdev/*` |
 | ISO build inputs | `iso/` |
@@ -31,10 +28,9 @@ how it's structured. Don't duplicate their content here — point to them.
 - Validates project-name arguments with `validate_project_name "${project}"`
   from `lib/virtdev/validate` (ASCII `[a-zA-Z0-9_-]`, at most 64 bytes).
   VM creation and launch validate their exact socket paths separately.
-- Acquires the exclusive virtdev lock with `lock_acquire` (or
-  `lock_acquire_for_maintain` from `virtdev-maintain`) before doing anything
-  that mutates virtdev state. See `DESIGN.md`'s "Concurrency and Locking"
-  section for which scripts lock and why.
+- Use `lock_acquire` before changing the store and `lock_machine` before
+  changing a VM's runtime or disks. Keep the order consistent. Use the
+  canonical transfer-target lock for downloads. See `DESIGN.md`.
 - Defaults `VIRTDEV_HOME` via `: "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"`.
 - Calls `arguments_parse` and `arguments_usage` for typed argv. The narrow
   exception is `virtdev-ssh`, whose repeatable one-token client options and
@@ -46,15 +42,10 @@ how it's structured. Don't duplicate their content here — point to them.
 
 ### The `virtdev` dispatcher
 
-`bin/virtdev` is the unified entry point. `virtdev start myproject`
-dispatches to `virtdev-start myproject`; `virtdev help start` dispatches
-to `virtdev-start --help`. Resolution order: adjacent sibling scripts
-first, then `PATH`. The dispatcher does not use the arguments library
-(it has its own option handling since it pre-dates the library and its
-parsing needs are different). Beyond the lifecycle commands (`start`,
-`stop`, `create`, `destroy`, etc.), the dispatcher also routes to
-query/utility commands: `log`, `port`, `path`, `pid`, `status`, `disk`,
-`monitor`, `generation`, `stale`, and `inspect`.
+Register new commands in `bin/virtdev` and update the independent inventory
+in `tests/test-source-install.bash`. Keep retired commands and all private
+helpers out of PATH extension discovery and dispatch. Put installed private
+tools in `libexec/virtdev/` and register them explicitly in `GNUmakefile`.
 
 ### Library-owned exit codes
 
@@ -70,10 +61,8 @@ Same error → same code, everywhere:
 | 76 | lock setup failure (cannot create/open the lock file) | `lock_acquire*` |
 | 77 | SSH key not found | `ssh_key_validate` |
 | 78 | SSH key permissions too open | `ssh_key_validate` |
-| 79 | invalid snapshot format | `snapshot_validate_format` |
 | 80 | trigger aborted the command | `trigger_fire` |
 | 81 | corrupt port file | `port_require` |
-| 82 | corrupt generation file | `generation_read` |
 | 83 | network backend binary not found | private `virtdev-netexec` shim |
 | 84 | network backend failed to initialise | private `virtdev-netexec` shim |
 | 86 | QEMU command not found (pre-flight before exec) | private `virtdev-netexec` shim |
@@ -82,11 +71,8 @@ Same error → same code, everywhere:
 | 104 | guest SSH transport marker missing or incompatible | `ssh_guest_contract_require` |
 | 105 | SSH config contains a forbidden client-identity directive | `ssh_config_require_safe` |
 
-Per-script exit codes are still numbered locally for things that aren't
-factored into a library (e.g., "project not found", "VM not running").
-**Every exit code within a script must be unique** — distinct failure
-modes get distinct codes so programmatic callers (like `virtdev-recreate`)
-can discriminate them.
+Per-command statuses should distinguish outcomes that require different
+recovery. Preserve the CLI status across optional cleanup.
 
 ### Bootstrap (top of every consumer script)
 
@@ -104,7 +90,7 @@ import error validate lock      # whatever this script needs
 `lib/virtdev/import` is the bootstrap module. Sourcing it provides:
 
 - `virtdev_library_directory` — resolved path to `lib/virtdev/`
-- `virtdev_bin_directory` — resolved path to `bin/`
+- `virtdev_libexec_directory` resolves the private helper directory.
 - `virtdev_loaded_libraries` — associative array tracking loaded libraries
 - `import()` — source libraries by name, idempotent
 
@@ -152,11 +138,6 @@ variadic 1+, `*` = variadic 0+. Example: `(project "ssh-args*")`.
 Companion arrays are discovered by naming convention:
 `<spec>_short`, `<spec>_placeholders`, `<spec>_positionals`.
 
-`virtdev-recreate` and `virtdev-upgrade` use `virtdev_bin_directory`
-(provided by the import module) to invoke sibling scripts by resolved
-path, avoiding PATH ordering issues between the dev tree and the
-installed package.
-
 ### Triggers (`lib/virtdev/trigger`)
 
 The trigger library provides `trigger_fire <event> [sys_var proj_var]`.
@@ -198,42 +179,12 @@ file passed to `ssh -F`. Priority order (SSH first-match-wins):
 3. `${XDG_CONFIG_HOME}/virtdev/projects/<name>/ssh_config`
 4. `${XDG_CONFIG_HOME}/virtdev/ssh_config`
 
-Process substitution (`<(...)`) cannot be used because ssh opens the
-`-F` path by name; the `/dev/fd/N` path is inaccessible by the time
-ssh reads it. A temp file with EXIT trap cleanup is required.
-
-The user's `~/.ssh/config` is intentionally excluded. This prevents
-dangerous global settings (`ForwardAgent`, `ControlMaster`) from
-leaking into untrusted VM connections.
-
-`ssh_transport_argv` is the only transport-policy builder. It pins the
-project-local known-host file and exact `virtdev-<project>` alias, strict
-ed25519 host checking, public-key-only authentication, client key, port, and
-disabled control sockets. These command-line values win over all assembled
-config. Poll, rsync, backup, restore, transfer, and maintenance call the same
-builder.
-
-Because identity files and certificates are additive in OpenSSH config,
-`ssh_config_require_safe` rejects identity-source and `Include` directives
-before the builder accepts an assembled config.
-
-The interactive grammar is:
-
-```
-virtdev-ssh <project> [--client-option=<option>]... [-- [command...]]
-```
-
-Client options are bounded, self-contained tokens from a small forwarding and
-session whitelist; they cannot set transport policy or destination. Agent and
-GSSAPI credential forwarding (`-A`, `-K`), backgrounding (`-f`), and
-connection-bypassing `-G`/`-V` are rejected. Arguments after `--` are remote
-argv, including literal help/color tokens.
-
-**Trap composition in `virtdev-ssh`:** ssh runs in the foreground. The EXIT
-trap unlinks the config before optional post hooks. During cleanup, signal
-traps record the final signal status; trigger supervision stops its process
-group before re-raising the signal. `pre_ssh_fired` prevents a post hook when
-the pre hook failed.
+Use `ssh_transport_argv` for interactive, batch and readiness checks.
+All application connections use the ownership-checked OpenSSH descriptor
+handoff. The session ID must stay pinned across slow hooks. A failed
+project pre-hook must release completed system setup. Batch transfers
+do not run interactive hooks. See `README.md` for supported options and
+the exact hook budgets.
 
 ### Library file rules (`lib/virtdev/*`)
 
@@ -271,7 +222,7 @@ variable scope, process, and shell options:
    uses and documents them in its header.
 8. **Naming: `<library>_<verb>_<rest>`.** The library prefix is the
    subsystem noun (`lock`, `validate`); the rest follows verb-noun
-   (`acquire`, `acquire_for_maintain`, `project_name`). No `__` prefix,
+   (`acquire`, `acquire_cache`, `project_name`). No `__` prefix,
    no `virtdev_` namespace — the library is internal-only and descriptive
    names are sufficient.
 9. **No file extension.** Files are imported as `import lock`, not
@@ -306,154 +257,18 @@ the changed runtime path needs evidence beyond the suite.
 `source -p` into the library files when warnings are suppressed for SC1090
 at the call site.
 
-## Bug patterns to watch for
 
-These six recurring failure modes were extracted from the 2026-04-25
-review and a series of hardening passes. Walk this list before declaring
-a feature complete:
+## Storage and packaging checks
 
-1. **Captured-but-unused metadata.** Don't read a value into a variable
-   and then never use it (or use it only for a log line that nobody reads).
-   Either make it load-bearing, or drop it.
-2. **Asymmetric pairs.** A pre-flight check has a corresponding teardown;
-   a setup has a corresponding cleanup; a writer has a corresponding
-   validator. Missing the inverse half causes silent skew. Audit every
-   "X happens here" for "where does X get cleaned up / validated / undone".
-3. **TOCTOU on teardown.** Reading state and then acting on it without
-   re-checking under the lock leaks a race. Particular hazards: VM
-   running checks, port-bind checks, file-existence checks before `rm`.
-4. **Cross-process state needs sync.** Anything systemd, anything fd-9
-   flock, anything in `${VIRTDEV_HOME}/projects/<name>/` that another
-   virtdev script might also touch — needs deliberate synchronization,
-   not just "the lock is held". `virtdev-stop`'s ACPI vs SIGTERM
-   escalation, `virtdev-start`'s post-systemd-run wait, and
-   `virtdev-maintain`'s reset-failed coordination with `virtdev-stop`
-   are the canonical examples.
-5. **Doc-vs-tool drift.** When the docs say "X happens" but the tool no
-   longer does X (or never did), users plan against the docs and get
-   surprised. After any behavior change, grep `README.md`, `DESIGN.md`,
-   and the script header comments for the old behavior.
-6. **Unprotected critical sections.** Multi-step mutations (rename-aside,
-   move-in, write-marker, remove-old) need signal traps around the
-   critical section and auto-recovery on re-entry. `virtdev-detach`
-   implements this pattern: `trap '' INT TERM HUP QUIT` before the
-   convert swap, restore after, and an identity-bound `.detach.transaction` journal.
-   In-place detach journals before rebasing and only repairs metadata
-   after both bound disk inodes are proven standalone. A `.bak` name alone
-   never authorizes recovery. `virtdev-maintain` uses
-   `virtdev-exchange` (`renameat2(2)` with `RENAME_EXCHANGE`), which
-   atomically swaps `system/` and `maintenance/` in a single syscall.
-   Prefer atomic operations when possible; use signal traps when
-   multi-step mutations cannot be avoided.
+Validate the actual staging directory with the final name. Require the
+saved server identity on restore. Only install and clone create a key.
+Checks on a working VM cannot establish that a replacement is valid.
+Keep both virtual sizes, byte comparisons, metadata and interrupted
+publication cases covered by `tests/store.py`. Reuse `virtdev-publish` and
+`virtdev-remove-tree` for publication and removal.
 
-The meta-habit is "finish the 'and then what?' question" — when adding
-or modifying a behavior, walk forward through what depends on it and
-backward through what it depends on.
-
-## Build and packaging
-
-`packaging/arch/PKGBUILD` (and `.SRCINFO`) ship the project as `virtdev-git` for the AUR.
-Install layout:
-
-- `bin/virtdev-*` → `/usr/bin/virtdev-*` (mode 755)
-- `lib/virtdev/*` → `/usr/lib/virtdev/*` (mode 644)
-- `libexec/virtdev/*` → `/usr/libexec/virtdev/*` (mode 755)
-- `iso/*` → `/usr/share/virtdev/profile/*`
-- Docs → `/usr/share/doc/virtdev/`
-
-`bash >= 5.3` is required (for `source -p`). Rust and the sibling liblinux
-checkout build the static network helper; Python is optional for inspection.
-The Arch recipe pins liblinux and uses `make install` for the canonical layout.
-
-Public commands and private helpers are installed by separate `bin/` and
-`libexec/virtdev/` packaging loops.
-
-## Common gotchas
-
-- **`VIRTDEV_HOME`** default is `${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev`.
-  Every script defaults it consistently.
-- **Project name `maintenance`** is reserved by `virtdev-maintain`. The
-  reservation is enforced at `virtdev-create` time. `virtdev-stop` skips
-  lock acquisition when the target is `maintenance`, providing a lockless
-  ACPI shutdown path for a stuck guest. To cancel the foreground maintenance
-  transaction while preserving staging, press Ctrl-C in its terminal.
-- **Sealed files (`system/*`)** are mode 444 by `chmod 444 system/*` glob
-  in `virtdev-seal` and `virtdev-maintain`. Adding new files to `system/`
-  means they get swept by the chmod too — fine today, but relevant for
-  any future in-place update to a sealed file.
-- **Guest SSH contract.** The installer must report
-  `capability:ssh-host-identity=1` before `complete`. The host writes
-  `guest-contract`; seal preserves it, create copies it into each project,
-  start checks the project copy, and maintain/recreate/upgrade check the base.
-  Detached projects keep their copy. Never add an insecure compatibility
-  fallback: migrate an older image with its matching host tools, then rebuild.
-- **Backup and restore over SSH.** Backup pulls a bounded tar stream; restore
-  pushes the recorded tree with rsync. Neither touches project qcow2 images or
-  takes the virtdev lock. A concurrent stop fails through the captured pipeline
-  status.
-- **Generation counter.** `virtdev-seal` writes the initial counter as `1`
-  to `system/generation`; `virtdev-maintain` increments on reseal.
-  `virtdev-create` copies the current value into the project's
-  `projects/<name>/generation`; `virtdev-start` refuses to boot if the
-  project's counter doesn't match the base's. Valid contents: a single
-  non-negative integer, or the literal `detached` (written by
-  `virtdev-detach`). Detached projects skip the generation check entirely.
-  The `virtdev-list` GENERATION column and `virtdev-stale` use these files.
-- **systemd `--user` units.** Project VMs run as transient
-  `virtdev-<project>.service` units via `systemd-run --user`.
-  `--collect` is intentionally omitted so failed units persist for
-  `ExecMainStatus` queries until `reset-failed` clears them.
-  `virtdev-start` calls `reset-failed` pre-launch; `virtdev-stop` calls
-  it post-stop *unless* the target is `maintenance` (which would race
-  `virtdev-maintain`'s own reset-failed coordination).
-- **fw_cfg hostname injection.** `virtdev-start` passes
-  `-fw_cfg name=opt/virtdev/project,string=<name>` to QEMU. The guest
-  reads this at boot (via a systemd unit) and sets the machine's hostname
-  from it. This is how each virtual machine knows its own project name
-  without per-project disk customization.
-- **Serial console autologin.** The guest's serial console (`ttyS0`)
-  auto-logs in as the `dev` user. This is emergency access for when SSH
-  is unavailable (e.g., network misconfiguration). Reachable from the
-  host via `socat - UNIX-CONNECT:${VIRTDEV_HOME}/projects/<project>/console.sock`.
-- **Lock visibility.** Store and cache locks live under
-  `${XDG_RUNTIME_DIR}/virtdev/locks` (or the XDG state fallback), keyed by
-  the canonical configured root. Contention prints the exact path and bounded
-  holder PID. `${VIRTDEV_HOME}/lock` remains for older-client compatibility.
-- **Network backend.** Every launch uses `virtdev-netexec` to supervise the
-  static Rust backend and QEMU in the same unit. The private inherited pipe
-  proves listening/connected states; `network.state` verifies PID/start ticks
-  before readiness publication. Backend death leaves QEMU offline. Preserve
-  the full offload-disabled stream argv in `lib/virtdev/qemu`.
-- **Network socket cleanup.** `network.sock` lives next to `monitor.sock`,
-  `qmp.sock`, and `console.sock` in the per-project directory. The socket set
-  is single-sourced in `lib/virtdev/runtime` (`runtime_socket_basenames`),
-  and every teardown routes through `runtime_clean` (sockets + port + launch
-  provenance) or
-  `runtime_clean_sockets` (sockets only), so all four sockets are swept
-  together: `virtdev-stop`'s `stop_finalize`, `virtdev-maintain`'s
-  `maintenance_cleanup` and its pre-launch sweep in `maintenance_boot`, and
-  `virtdev-start`'s `cleanup_failed_start` trap and pre-launch sweep (now the
-  full `runtime_clean` — it clears a stale port too, since the port is written
-  last, after the QMP liveness confirm). `virtdev-netexec` accepts one secured
-  runtime directory and refuses existing network endpoints. Only a caller with
-  terminal unit proof clears stale controls. Installer cleanup also requires
-  the supervisor's matching child-reaping record.
-- **Per-project directory permissions (mode 0700).** `virtdev-create`
-  and `virtdev-maintain` create project directories with mode 0700.
-  Store lock acquisition also hardens `${VIRTDEV_HOME}`. This protects the
-  socket files (`network.sock`, `monitor.sock`) from other local users.
-- **Rootless zones.** `lib/virtdev/network` parses bounded complete host-side
-  configuration. `none` is the default; explicit zones override the project
-  default. Running backends retain policy until restart. Route discovery failure
-  denies admission; host routing changes take networking offline. Status/list
-  expose `running-offline`. See `network/CONTRACT.md` and the backend guide.
-
-## Process notes
-
-- **Design specs and dev narrative stay uncommitted.** This repo's
-  convention is to leave design/brainstorm docs as untracked files in
-  `docs/superpowers/`; the user strips dev narrative and publishes
-  distilled versions after feature completion.
-- **Per-step verification gate.** When refactoring, each commit ends in
-  a verified state: `bash -n` clean, `shellcheck` clean, smoke test
-  passes. No "let's revisit later" — fix in place before moving on.
+Build the static backend against the sibling liblinux revision pinned in
+`packaging/arch/PKGBUILD`. Regenerate `.SRCINFO` when dependencies change.
+`make install-built` copies an already verified build. Test the staged
+installation in an empty prefix. The network smoke test is documented
+in `network/linux/README.md`.

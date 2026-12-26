@@ -52,73 +52,27 @@ layout_entries() {
   '
 }
 
-for document in README.md DESIGN.md; do
-  layout="$(layout_section "${repository}/${document}")"
-  entries="$(layout_entries "${repository}/${document}")"
-  layout_flat="${layout//$'\n'/ }"
-  for artifact in 'transfer-target-<sha256>.lock' \
-    '<host-download-stage-parent>/' '.virtdev-transfer.XXXXXXXX/' \
-    '<host-target-parent>/' '.virtdev-transfer-recovery.XXXXXXXX/' \
-    publication publication.tmp previous move.transaction \
-    'move.transaction.tmp.<pid>' \
-    transactions/ \
-    'recreate.<project>.<random>/' 'upgrade.<random>/' 'maintain.<random>/' \
-    .detach.transaction .detach.transaction.tmp system.qcow2.bak \
-    home.qcow2.bak system.qcow2.detach home.qcow2.detach \
-    generation.detach.tmp; do
-    if ! grep -Fxq -- "${artifact}" <<< "${entries}"; then
-      printf '%s Data Layout does not document %s\n' \
-        "${document}" "${artifact}" >&2
-      exit 1
-    fi
-  done
-  if [[ "${layout_flat}" != *'bare `.bak` file has no recovery authority'* ]]; then
-    printf '%s Data Layout does not deny recovery authority to bare .bak files\n' \
-      "${document}" >&2
+entries="$(layout_entries "${repository}/DESIGN.md")"
+for artifact in .virtdev-store installation-stage/ projects/ system.qcow2 home.qcow2 \
+    guest-contract ssh-host/ host_key host_key.pub known_hosts nvram archives/ .id \
+    .NAME.stage/ .NAME.pending .HH-MM-SS.stage/ .HH-MM-SS.pending; do
+  grep -Fxq -- "${artifact}" <<< "${entries}" || {
+    printf 'Undocumented storage artifact %s\n' "${artifact}" >&2
     exit 1
-  fi
-  for contract in NUL-delimited 'open handles' \
-    'Remove that directory manually only' 'new target is validated' \
-    'old handles have stopped' 'ambiguous publication is evidence'; do
-    if [[ "${layout_flat}" != *"${contract}"* ]]; then
-      printf '%s Data Layout does not document transfer recovery contract %s\n' \
-        "${document}" "${contract}" >&2
-      exit 1
-    fi
-  done
+  }
 done
 
-for document in README.md DESIGN.md; do
-  product_contract="$(< "${repository}/${document}")"
-  for contract in 'preventive aggregate host transaction cap' \
-    'bounded recovery window' 'guest set-id bits' 'hardlink groups' \
-    'nanosecond metadata' 'extended attributes or ACLs'; do
-    if [[ "${product_contract}" != *"${contract}"* ]]; then
-      printf '%s does not document transfer contract %s\n' \
-        "${document}" "${contract}" >&2
-      exit 1
-    fi
-  done
-  if [[ "${product_contract}" != *'Snapshot publication is atomic no-replace'* ]]; then
-    printf '%s does not document atomic backup publication\n' \
-      "${document}" >&2
+for script in "${repository}"/bin/virtdev-*; do
+  name="${script##*/virtdev-}"
+  grep -Fq "\`${name}" "${repository}/README.md" || {
+    printf 'Missing command %s in README.md\n' "${name}" >&2
     exit 1
-  fi
+  }
 done
 
-color_contract="$(sed -n '/All commands support `--color=/,/^$/p' \
-  "${repository}/README.md")"
-for contract in 'stream receiving styled output' '`virtdev-list`' \
-  '`virtdev-disk`' 'probe stdout'; do
-  if [[ "${color_contract}" != *"${contract}"* ]]; then
-    printf 'README.md auto-color contract does not mention %s\n' \
-      "${contract}" >&2
-    exit 1
-  fi
+for phrase in --full --incremental --differential --flatten --delete --list \
+    --replace --gpu --zone --client-option=-oExitOnForwardFailure=yes \
+    'hardlink groups' 'guest set-id bits' 'extended attributes' 'stream receiving styled output'; do
+  grep -Fiq -- "${phrase}" "${repository}/README.md" || exit 1
 done
-if [[ "${color_contract}" == *'when stderr is a terminal'* ]]; then
-  printf 'README.md still describes auto-color as universally stderr-based\n' >&2
-  exit 1
-fi
-
-printf 'ok - library, recovery-layout, and auto-color documentation is complete\n'
+printf 'ok - library, commands and recovery layout are documented\n'

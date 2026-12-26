@@ -16,7 +16,7 @@ fd00:7664::/64. Host SSH remains available in every zone.
 *virtdev start* _project_ [*--zone* _name_] selects *none*, *wan*, *lan*, *full*,
 or a custom zone. The default comes from the host-side project zone file, then
 *none*. Missing or malformed defaults select *none*. An invalid explicit zone
-fails launch. Installer and maintenance VMs use *wan*. The compatibility
+fails launch. The installer uses *wan*. The compatibility
 *--unfiltered* option selects *full*.
 
 *none* denies guest egress. *wan* allows public non-host destinations. *lan*
@@ -39,7 +39,7 @@ VM's policy. No root service or firewall apply step is required.
 # INSPECTION
 
 Start *virtdev inspect --socket* _path_ [*--pcap* _new-file_], then pass that
-socket to *virtdev start*, *virtdev maintain* or *virtdev install* with
+socket to *virtdev start* or *virtdev install* with
 *--inspect* _path_. The socket parent must be a private directory. The collector
 shows both directions, admission outcomes and capture loss. *--max-bytes*
 changes the default 16 MiB PCAP cap. Existing output files are preserved. Python

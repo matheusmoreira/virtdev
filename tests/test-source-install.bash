@@ -78,6 +78,7 @@ fi
 
 assert_copy "${repository}/README.md" \
   "${install_root}/opt/virtdev/share/doc/virtdev/README.md" 644
+assert_copy "${repository}/MIGRATION.md" "${tools}/share/doc/virtdev/MIGRATION.md" 644
 assert_copy "${repository}/DESIGN.md" \
   "${install_root}/opt/virtdev/share/doc/virtdev/DESIGN.md" 644
 assert_copy "${repository}/LICENSE.AGPLv3" \

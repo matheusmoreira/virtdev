@@ -1,6 +1,6 @@
 # Migrating from passt and the host firewall
 
-New project, maintenance and installer VMs use the packaged `virtdev-net`
+New ordinary and installer VMs use the packaged `virtdev-net`
 backend. No passt, nftables rules, root network service, cgroup pins or `firewall
 apply` step is required. The user-owned zone files retain their syntax. They
 are parsed at each launch, and changes take effect on VM restart.

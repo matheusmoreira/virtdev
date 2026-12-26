@@ -96,6 +96,7 @@ install install-built:
 	install -m 0644 $(libraries) "$(DESTDIR)$(libdir)"
 	cp -a --no-preserve=ownership -- iso/. "$(DESTDIR)$(profiledir)/"
 	install -Dm0644 README.md "$(DESTDIR)$(docdir)/README.md"
+	install -Dm0644 MIGRATION.md "$(DESTDIR)$(docdir)/MIGRATION.md"
 	install -Dm0644 DESIGN.md "$(DESTDIR)$(docdir)/DESIGN.md"
 	install -d "$(DESTDIR)$(docdir)/network/linux"
 	install -m 0644 network/CONTRACT.md network/MIGRATION.md network/SUPPLY-CHAIN.md "$(DESTDIR)$(docdir)/network/"
