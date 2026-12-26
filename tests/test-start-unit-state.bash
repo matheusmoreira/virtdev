@@ -222,6 +222,8 @@ for control in "${controls[@]}"; do
   fi
 done
 
+# Relative paths must survive submission to a service with a different cwd.
+cd "${test_tmp}"
 argv_file="${test_tmp}/systemd-run.argv"
 stop_marker="${test_tmp}/stop.called"
 rm -f -- "${marker}"
@@ -231,15 +233,15 @@ SYSTEMCTL_STOP_FILE="${stop_marker}" \
 SYSTEMD_RUN_MARKER="${marker}" \
 SYSTEMD_RUN_ARGV_FILE="${argv_file}" \
 SYSTEMD_RUN_STATUS=42 \
-XDG_CONFIG_HOME="${test_tmp}/custom config" \
+XDG_CONFIG_HOME="custom config" \
 START_RUNTIME_DIRECTORY="${project_directory}" \
 PATH="${fixture_bin}:${PATH}" \
 HOME="${test_tmp}" \
-VIRTDEV_HOME="${virtdev_home}" \
+VIRTDEV_HOME=store \
 VIRTDEV_LOCK_DIRECTORY="${lock_directory}" \
-OVMF_CODE="${firmware}" \
+OVMF_CODE=OVMF.fd \
 NO_COLOR=1 \
-  "${repository}/bin/virtdev-start" --unfiltered probe \
+  "${repository}/bin/virtdev-start" --unfiltered --inspect capture.sock probe \
     >"${output}" 2>&1 || status=$?
 if (( status != 42 )) || [[ ! -e "${marker}" || ! -s "${argv_file}" ]]; then
   printf 'start did not reach the controlled submission fixture (status %d)\n' \
@@ -266,6 +268,10 @@ for control in "${controls[@]}"; do
   fi
 done
 mapfile -d '' -t systemd_run_argv < "${argv_file}"
+for absolute in "${project_directory}/system.qcow2" "${project_directory}/ssh-host/host_key" \
+                "${firmware}" "${test_tmp}/capture.sock"; do
+  [[ "${systemd_run_argv[*]}" == *"${absolute}"* ]]
+done
 expected_monitor="--setenv=VIRTDEV_STOP_MONITOR_SOCK=${project_directory}/monitor.sock"
 expected_stop="--property=ExecStop=${repository}/libexec/virtdev/virtdev-stop-acpi probe \${MAINPID}"
 expected_config="--setenv=XDG_CONFIG_HOME=${test_tmp}/custom config"

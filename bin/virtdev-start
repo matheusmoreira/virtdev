@@ -77,14 +77,6 @@ if reserved_reason="$(validate_project_name_reserved "${project}")"; then
   error 2 <<<"${reserved_reason}"
 fi
 
-project_directory="${VIRTDEV_HOME}/projects/${project}"
-if ! runtime_socket_paths_fit "${project_directory}"; then
-  error 2 <<MESSAGE
-Runtime path is too long for Unix sockets: '${project_directory}'
-Move the store to a shorter VIRTDEV_HOME before starting this project.
-MESSAGE
-fi
-
 # Require QMP transport and parsing before any launch mutation.
 if ! command -v socat &>/dev/null; then
   error 23 <<MESSAGE
@@ -98,6 +90,17 @@ jq is required for authoritative QMP launch confirmation.
 Install jq and retry: pacman -S jq
 MESSAGE
 fi
+
+# The user service normally starts in the login directory. Resolve all
+# caller-relative paths here so validation and QEMU refer to the same VM.
+VIRTDEV_HOME="$(realpath -m -- "${VIRTDEV_HOME}")"
+OVMF_CODE="$(realpath -m -- "${OVMF_CODE}")"
+XDG_CONFIG_HOME="$(realpath -m -- "${XDG_CONFIG_HOME:-${HOME}/.config}")"
+if [[ -n "${flags[inspect]:-}" && "${flags[inspect]}" != /* ]]; then
+  flags[inspect]="$PWD/${flags[inspect]}"
+fi
+project_directory="${VIRTDEV_HOME}/projects/${project}"
+store_check_destination "${project}"
 
 # Explicit zone, host-controlled project default, then deny by default.
 zone="${flags[zone]:-}"
@@ -314,7 +317,7 @@ systemd-run \
     --unit="${unit}" \
     --slice="${slice}" \
     --description="${owner} ${launch_id}" \
-    --setenv="XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}" \
+    --setenv="XDG_CONFIG_HOME=${XDG_CONFIG_HOME}" \
     --setenv="VIRTDEV_STOP_MONITOR_SOCK=$(runtime_monitor_sock "${project_directory}")" \
     --property="ExecStop=${virtdev_libexec_directory}/virtdev-stop-acpi ${project} \${MAINPID}" \
     --property="TimeoutStopSec=${VIRTDEV_STOP_TIMEOUT}" \
