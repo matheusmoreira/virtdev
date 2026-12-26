@@ -282,7 +282,7 @@ ssh_poll_until_ready() {
   local -r project="$1" key="$2" port="$3" unit="$4" timeout="$5"
   integer_is_bounded_positive "${timeout}" 86400 || return 1
   local -r ssh_poll_deadline=$(( BASH_MONOSECONDS + timeout ))
-  local state remaining probe_timeout connect_timeout instance='' current status
+  local state remaining probe_timeout connect_timeout instance='' current status authenticated=0
   local -a ssh_argv=()
   VIRTDEV_SSH_POLL_STATE="timeout"
   while (( BASH_MONOSECONDS < ssh_poll_deadline )); do
@@ -309,6 +309,11 @@ ssh_poll_until_ready() {
       VIRTDEV_SSH_POLL_STATE=changed
       return 3
     fi
+    (( BASH_MONOSECONDS < ssh_poll_deadline )) || break
+    if (( authenticated )); then
+      VIRTDEV_SSH_POLL_STATE=ready
+      return 0
+    fi
     if [[ -z "${instance}" ]]; then
       instance="${current}"
       export _VIRTDEV_CONNECT_LAUNCH="${instance}"
@@ -320,15 +325,9 @@ ssh_poll_until_ready() {
     connect_timeout=$(( remaining < 3 ? remaining : 3 ))
     ssh_argv[-1]="ConnectTimeout=${connect_timeout}"
     if timeout -k 1 "${probe_timeout}" "${ssh_argv[@]}" dev@127.0.0.1 true 2>/dev/null; then
-      remaining=$(( ssh_poll_deadline - BASH_MONOSECONDS ))
-      (( remaining > 0 )) || break
-      if [[ "$(machine_invocation "${project}" "${remaining}")" == "${instance}" ]] \
-          && port_live "${project}" "${port}" >/dev/null; then
-        VIRTDEV_SSH_POLL_STATE=ready
-        return 0
-      fi
-      VIRTDEV_SSH_POLL_STATE=changed
-      return 3
+      # Reuse the same manager, launch, port and deadline checks after success.
+      authenticated=1
+      continue
     fi
     remaining=$(( ssh_poll_deadline - BASH_MONOSECONDS ))
     (( remaining > 0 )) || break

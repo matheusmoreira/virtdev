@@ -108,6 +108,37 @@ if (( status != 1 || elapsed > 3 )) \
   exit 1
 fi
 
+# A VM entering shutdown during the authenticated probe is no longer ready.
+(
+  export SYSTEMCTL_ACTIVE_SEQUENCE_FILE="${test_tmp}/during-probe"
+  printf 'active\ndeactivating\n' > "${SYSTEMCTL_ACTIVE_SEQUENCE_FILE}"
+  printf '#!/bin/sh\nexit 0\n' > "${fixture_bin}/ssh"
+  status=0
+  ssh_poll_until_ready probe "${client_key}" 2222 virtdev-probe 5 || status=$?
+  [[ "${status}" == 2 && "${VIRTDEV_SSH_POLL_STATE}" == nonterminal ]]
+)
+
+# A slow final owner lookup is a timeout even after a successful SSH probe.
+(
+  export RECHECK="${test_tmp}/recheck" FIXTURE_MANAGER="${repository}/tests/fixtures/systemctl"
+  rm -- "${fixture_bin}/systemctl"
+  cat > "${fixture_bin}/systemctl" <<'MANAGER'
+#!/usr/bin/env bash
+if [[ -e "$RECHECK" && "$*" == *--property=Description* ]]; then
+  echo checking > "$RECHECK"
+  sleep 10
+fi
+exec "$FIXTURE_MANAGER" "$@"
+MANAGER
+  chmod +x "${fixture_bin}/systemctl"
+  # shellcheck disable=SC2016
+  printf '%s\n' '#!/bin/sh' 'touch "$RECHECK"' > "${fixture_bin}/ssh"
+  status=0
+  SYSTEMCTL_ACTIVE_STATE=active \
+    ssh_poll_until_ready probe "${client_key}" 2222 virtdev-probe 2 || status=$?
+  [[ -s "${RECHECK}" && "${status}" == 1 && "${VIRTDEV_SSH_POLL_STATE}" == timeout ]]
+)
+
 qmp_sock="${test_tmp}/qmp.sock"
 /usr/bin/socat UNIX-LISTEN:"${qmp_sock}",fork EXEC:/bin/true >/dev/null 2>&1 &
 qmp_listener_pid=$!
