@@ -69,7 +69,7 @@ wait "${hook_pid}"
 hook_pid=''
 wait "${listener_pid}"
 listener_pid=''
-[[ "$(< "${capture}")" == system_powerdown ]]
+printf 'system_powerdown\n' | cmp - "${capture}"
 
 sleep 30 &
 guest_pid=$!
