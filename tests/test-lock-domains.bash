@@ -96,6 +96,17 @@ start_holder clone "${home_a}" "${cache_a}" "${ready}" "${release}"
     (( status == 75 ))
     grep -Fq "virtdev-${name}" "${test_tmp}/start"
   done
+  # Each real clone must take both locks before inspecting either VM.
+  for name in clonefrom cloneto; do
+    args=(clonefrom free)
+    if [[ "${name}" == cloneto ]]; then args=(free cloneto); fi
+    status=0
+    VIRTDEV_HOME="${home_b}" "${repository}/bin/virtdev-clone" "${args[@]}" \
+      >"${test_tmp}/clone" 2>&1 || status=$?
+    (( status == 75 ))
+    grep -Fq "virtdev-${name}" "${test_tmp}/clone"
+    [[ ! -e "${home_b}/projects/${args[1]}" ]]
+  done
   status=0
   VIRTDEV_HOME="${home_a}" "${repository}/bin/virtdev-backup" \
     --delete clonefrom 2026-01-01/00-00-00 >"${test_tmp}/delete" 2>&1 || status=$?

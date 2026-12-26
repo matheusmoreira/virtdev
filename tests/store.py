@@ -201,11 +201,15 @@ class Store(unittest.TestCase):
         self.assertEqual(json.loads((self.archive / b / "point.json").read_text())["parent"], a)
 
     def test_clone(self):
+        fill(self.vm / "home.qcow2", 65)
         self.call("clone", "copy", "demo")
         other = self.home / "projects/copy"
         self.assertNotEqual((other / "ssh-host/host_key.pub").read_bytes(), self.key)
         for file in ["system.qcow2", "home.qcow2", "nvram"]:
             self.assertFalse((other / file).samefile(self.vm / file))
+        read(other / "system.qcow2", 33)
+        read(other / "home.qcow2", 65)
+        self.assertEqual((other / "nvram").read_bytes(), b"variables")
         fill(other / "system.qcow2", 12)
         read(self.disk, 33)
         (self.home / "archives").rename(self.home / "elsewhere")
