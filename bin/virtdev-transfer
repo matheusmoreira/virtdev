@@ -18,13 +18,10 @@
 #     virtdev-transfer myproject :~/src ./src
 #
 # Remote paths without a leading '/' are relative to /home/dev.
-# Trailing slash semantics follow rsync convention:
-# 'dir/' copies contents, 'dir' copies the directory itself.
-#
-# Requires rsync on the host and, for uploads, the guest. Downloads
-# require tar on both sides.
-#
-#     pacman -S rsync
+# Downloads create one new entry. Existing directories accept a new child
+# by basename. With a trailing source slash the destination itself must be
+# absent and the source must be a directory. No host entry is replaced.
+# Uploads require rsync on both sides. Downloads require GNU tar.
 #
 # Configuration via environment variables:
 #
@@ -52,7 +49,7 @@
 #   13  guest transport, upload, or archive capture failed
 #   14  guest produced an unsafe or malformed archive
 #   15  host publication target is unsafe or incompatible
-#   16  publication committed but its durability status is indeterminate
+#   16  publication or durability uncertain, stage preserved for inspection
 #   64  usage error
 #   75  another transfer holds the host-target lock
 #   76  host-target lock setup failed
@@ -148,13 +145,6 @@ port_require_live port "${project}"
 
 ssh_key_validate "${VIRTDEV_SSH_KEY}"
 
-if ! command -v rsync &>/dev/null; then
-  error 8 <<MESSAGE
-rsync not found
-Install it with: pacman -S rsync
-MESSAGE
-fi
-
 src_is_remote=0
 dest_is_remote=0
 
@@ -190,24 +180,6 @@ transfer_remaining() {
     || error 12 <<<'Transfer wall-clock deadline expired'
 }
 
-transfer_deadline_run() {
-  local remaining=$(( transfer_deadline - BASH_MONOSECONDS ))
-
-  (( remaining > 0 )) || return 124
-  timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-    "${remaining}" "$@"
-}
-
-transfer_deadline_capture() {
-  local -n _transfer_deadline_capture_result="${1}"
-  shift
-  local status=0
-
-  _transfer_deadline_capture_result="$(transfer_deadline_run "$@")" \
-    || status=$?
-  return "${status}"
-}
-
 transfer_publication_run() {
   local remaining=$(( transfer_deadline - BASH_MONOSECONDS ))
 
@@ -216,31 +188,8 @@ transfer_publication_run() {
     "${remaining}" "$@"
 }
 
-transfer_recovery_begin() {
-  transfer_recovery_deadline=$((
-    BASH_MONOSECONDS + VIRTDEV_TRANSFER_KILL_AFTER
-  ))
-}
-
-transfer_recovery_run() {
-  local remaining=$(( transfer_recovery_deadline - BASH_MONOSECONDS ))
-
-  (( remaining > 0 )) || return 124
-  timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-    "${remaining}" "$@"
-}
-
-transfer_recovery_capture() {
-  local -n _transfer_recovery_capture_result="${1}"
-  shift
-  local status=0
-
-  _transfer_recovery_capture_result="$(transfer_recovery_run "$@")" \
-    || status=$?
-  return "${status}"
-}
-
 if (( dest_is_remote )); then
+  command -v rsync >/dev/null || error 8 <<<'Uploads require rsync.'
   printf >&2 'Copying to %s...\n' "${project}"
   upload_diagnostic_directory="$(mktemp -d \
     --tmpdir virtdev-transfer-upload.XXXXXXXXXX)" \
@@ -293,7 +242,7 @@ MESSAGE
   exit 0
 fi
 
-for command in tar rsync realpath; do
+for command in tar realpath; do
   command -v "${command}" &>/dev/null \
     || error 8 <<<"${command} is required for bounded downloads"
 done
@@ -301,10 +250,8 @@ done
 # shellcheck disable=SC2154  # helper directory provided by import
 archive_gate="${virtdev_libexec_directory}/virtdev-archive-gate"
 copy_tree_helper="${virtdev_libexec_directory}/virtdev-copy-tree"
-file_state_helper="${virtdev_libexec_directory}/virtdev-file-state"
 publish_helper="${virtdev_libexec_directory}/virtdev-publish"
-for helper in "${archive_gate}" "${copy_tree_helper}" "${file_state_helper}" \
-  "${publish_helper}"; do
+for helper in "${archive_gate}" "${copy_tree_helper}" "${publish_helper}"; do
   [[ -x "${helper}" ]] \
     || error 11 <<<"Required bounded-transfer helper is unavailable: ${helper}. Run 'make'."
 done
@@ -378,19 +325,17 @@ else
   dest_absolute="${dest_parent%/}/${dest_name}"
 fi
 
-if (( remote_trailing )); then
-  [[ "${dest_absolute}" != / ]] \
-    || error 15 <<<'Refusing to merge a download into the host filesystem root'
-  transaction_parent="${dest_absolute%/*}"
-  [[ -n "${transaction_parent}" ]] || transaction_parent=/
-elif (( dest_initial_directory )); then
-  transaction_parent="${dest_absolute}"
-else
-  transaction_parent="${dest_absolute%/*}"
-  [[ -n "${transaction_parent}" ]] || transaction_parent=/
+target="${dest_absolute}"
+if (( dest_initial_directory && ! remote_trailing )); then
+  target="${dest_absolute%/}/${remote_basename}"
 fi
+transaction_parent="${target%/*}"
+[[ -n "${transaction_parent}" ]] || transaction_parent=/
 [[ -d "${transaction_parent}" && ! -L "${transaction_parent}" ]] \
   || error 15 <<<"Unsafe publication parent: ${transaction_parent}"
+lock_acquire_transfer_target "${target}"
+[[ ! -e "${target}" && ! -L "${target}" ]] \
+  || error 15 <<<"Download target already exists: ${target}"
 
 transfer_transaction="$(mktemp -d \
   --tmpdir="${transaction_parent}" '.virtdev-transfer.XXXXXXXX')" \
@@ -398,10 +343,6 @@ transfer_transaction="$(mktemp -d \
 transfer_preserve_transaction=0
 transfer_df_counter=0
 transfer_du_counter=0
-transfer_file_state_counter=0
-candidate_identity=''
-transfer_recovery_deadline=0
-
 cleanup_transfer() {
   local -r cleanup_status=$?
   local mount_path='' remove_status=0
@@ -599,22 +540,14 @@ transfer_transaction_remaining_checked() {
 }
 
 transfer_copy_tree_core() {
-  local -r source_tree="${1}" destination_parent="${2}" policy="${3:-}"
+  local -r source_tree="${1}" destination_parent="${2}"
   local remaining copy_status=0 diagnostic_status=0 budget_status=0
   local source_allocated='' transaction_remaining='' copy_ceiling
   local preflight_status=0
-  local summary_entries summary_bytes summary_device summary_inode extra
+  local summary_entries summary_bytes extra
   local summary="${destination_parent}/summary"
   local capture="${destination_parent}.stderr"
   local fifo="${destination_parent}.stderr.fifo"
-  local -a helper_options=(identity)
-
-  case "${policy}" in
-    '') ;;
-    reject-xattrs|strip-setid) helper_options+=("${policy}") ;;
-    *) return 3 ;;
-  esac
-
   transfer_du_value source_allocated "${source_tree}" \
     'tree-copy-source' || preflight_status=$?
   case "${preflight_status}" in
@@ -632,16 +565,11 @@ transfer_copy_tree_core() {
     *) return 3 ;;
   esac
   copy_ceiling=$(( source_allocated + transfer_stage_overhead ))
-  if [[ "${policy}" == reject-xattrs ]]; then
-    copy_ceiling="${VIRTDEV_TRANSFER_MAX_ALLOCATED_BYTES}"
-  fi
   (( copy_ceiling <= VIRTDEV_TRANSFER_MAX_ALLOCATED_BYTES \
       && copy_ceiling <= transaction_remaining )) || return 4
 
   TRANSFER_COPY_ENTRIES=''
   TRANSFER_COPY_BYTES=''
-  TRANSFER_COPY_DEVICE=''
-  TRANSFER_COPY_INODE=''
   mkdir -m 0700 -- "${destination_parent}" || return 3
   remaining=$(( transfer_deadline - BASH_MONOSECONDS ))
   (( remaining > 0 )) || return 2
@@ -651,8 +579,7 @@ transfer_copy_tree_core() {
         "${remaining}" "${copy_tree_helper}" \
         "${source_tree}" "${destination_parent}" \
         "${VIRTDEV_TRANSFER_MAX_BYTES}" "${VIRTDEV_TRANSFER_MAX_ENTRIES}" \
-        "${transfer_free_space_reserve}" "${transfer_inode_reserve}" \
-        "${helper_options[@]}" > "${summary}" || copy_status=$?
+        "${transfer_free_space_reserve}" "${transfer_inode_reserve}" > "${summary}" || copy_status=$?
   bounded_stderr_emit "${capture}" \
     "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" || diagnostic_status=$?
   case "${diagnostic_status}" in
@@ -665,21 +592,17 @@ transfer_copy_tree_core() {
     0) ;;
     47) return 1 ;;
     42|44|45|46|48) return 4 ;;
-    49) return 5 ;;
     124|137) return 2 ;;
     *) return 3 ;;
   esac
-  read -r summary_entries summary_bytes summary_device summary_inode extra \
+  read -r summary_entries summary_bytes extra \
     < "${summary}"
   [[ "${summary_entries}" =~ ^[0-9]+$ \
       && "${summary_bytes}" =~ ^[0-9]+$ \
-      && "${summary_device}" =~ ^[0-9]+$ \
-      && "${summary_inode}" =~ ^[0-9]+$ && -z "${extra}" ]] \
+      && -z "${extra}" ]] \
     || return 3
   TRANSFER_COPY_ENTRIES="${summary_entries}"
   TRANSFER_COPY_BYTES="${summary_bytes}"
-  TRANSFER_COPY_DEVICE="${summary_device}"
-  TRANSFER_COPY_INODE="${summary_inode}"
   transfer_transaction_budget 'tree-copy' || budget_status=$?
   case "${budget_status}" in
     0) ;;
@@ -690,254 +613,18 @@ transfer_copy_tree_core() {
 }
 
 transfer_copy_tree() {
-  local -r source_tree="${1}" destination_parent="${2}" phase="${3}" \
-    policy="${4:-}"
+  local -r source_tree="${1}" destination_parent="${2}" phase="${3}"
   local copy_status=0
 
   transfer_copy_tree_core "${source_tree}" "${destination_parent}" \
-    "${policy}" \
     || copy_status=$?
   case "${copy_status}" in
     0) ;;
     1) error 14 <<<"${phase} changed while a stable copy was being constructed" ;;
     2) error 12 <<<"${phase} exceeded the transfer deadline" ;;
     4) error 11 <<<"${phase} exceeded a transfer resource or structure limit" ;;
-    5) error 15 <<<"${phase} contains extended attributes or ACLs that cannot be preserved" ;;
     *) error 11 <<<"Could not construct a stable tree during ${phase}" ;;
   esac
-}
-
-transfer_file_state() {
-  local -r source_file="${1}"
-  local device inode mode uid gid links size mtime_seconds mtime_nanoseconds
-  local ctime_seconds ctime_nanoseconds digest extra
-  local remaining command_status=0 diagnostic_status=0
-  local output capture fifo
-
-  TRANSFER_FILE_IDENTITY=''
-  TRANSFER_FILE_SEMANTIC=''
-  (( ++transfer_file_state_counter ))
-  output="${transfer_transaction}/file-state-${transfer_file_state_counter}"
-  capture="${output}.stderr"
-  fifo="${output}.stderr.fifo"
-  remaining=$(( transfer_deadline - BASH_MONOSECONDS ))
-  (( remaining > 0 )) || return 2
-  bounded_stderr_run "${capture}" "${fifo}" \
-      "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" \
-      timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-        "${remaining}" "${file_state_helper}" "${source_file}" \
-        "${VIRTDEV_TRANSFER_MAX_ALLOCATED_BYTES}" \
-        > "${output}" || command_status=$?
-  bounded_stderr_emit "${capture}" \
-    "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" || diagnostic_status=$?
-  case "${diagnostic_status}" in
-    0) ;;
-    2) return 4 ;;
-    *) return 3 ;;
-  esac
-  rm -f -- "${capture}" || return 3
-  case "${command_status}" in
-    0) ;;
-    44|47) return 1 ;;
-    49) return 5 ;;
-    124|137) return 2 ;;
-    *) return 3 ;;
-  esac
-  read -r device inode mode uid gid links size mtime_seconds \
-    mtime_nanoseconds ctime_seconds ctime_nanoseconds digest extra \
-    < "${output}"
-  [[ "${device}" =~ ^[0-9]+$ && "${inode}" =~ ^[0-9]+$ \
-      && "${mode}" =~ ^[0-9a-f]+$ && "${uid}" =~ ^[0-9]+$ \
-      && "${gid}" =~ ^[0-9]+$ && "${links}" =~ ^[0-9]+$ \
-      && "${size}" =~ ^[0-9]+$ \
-      && "${mtime_seconds}" =~ ^-?[0-9]+$ \
-      && "${mtime_nanoseconds}" =~ ^[0-9]+$ \
-      && "${ctime_seconds}" =~ ^-?[0-9]+$ \
-      && "${ctime_nanoseconds}" =~ ^[0-9]+$ \
-      && "${digest}" =~ ^[0-9a-f]{64}$ && -z "${extra}" \
-      && ${#mtime_nanoseconds} -le 9 \
-      && ${#ctime_nanoseconds} -le 9 ]] || return 3
-  (( 10#${mtime_nanoseconds} <= 999999999 \
-      && 10#${ctime_nanoseconds} <= 999999999 )) || return 3
-  rm -f -- "${output}" || return 3
-
-  TRANSFER_FILE_IDENTITY="${device}:${inode}"
-  TRANSFER_FILE_SEMANTIC="${mode}:${uid}:${gid}:${links}:${size}:"
-  TRANSFER_FILE_SEMANTIC+="${mtime_seconds}:${mtime_nanoseconds}:${digest}"
-}
-
-transfer_copy_tree_for_validation() {
-  local -r source_tree="${1}" destination_parent="${2}" policy="${3:-}"
-  local copy_status=0
-
-  TRANSFER_VALIDATION_ENTRIES=''
-  TRANSFER_VALIDATION_BYTES=''
-  TRANSFER_VALIDATION_DEVICE=''
-  TRANSFER_VALIDATION_INODE=''
-  transfer_copy_tree_core "${source_tree}" "${destination_parent}" \
-    "${policy}" \
-    || copy_status=$?
-  (( copy_status == 0 )) || return "${copy_status}"
-  TRANSFER_VALIDATION_ENTRIES="${TRANSFER_COPY_ENTRIES}"
-  TRANSFER_VALIDATION_BYTES="${TRANSFER_COPY_BYTES}"
-  TRANSFER_VALIDATION_DEVICE="${TRANSFER_COPY_DEVICE}"
-  TRANSFER_VALIDATION_INODE="${TRANSFER_COPY_INODE}"
-}
-
-transfer_directory_root_state() {
-  local -r directory="${1}"
-  local remaining command_status=0
-
-  TRANSFER_DIRECTORY_ROOT_STATE=''
-  remaining=$(( transfer_deadline - BASH_MONOSECONDS ))
-  (( remaining > 0 )) || return 2
-  TRANSFER_DIRECTORY_ROOT_STATE="$(LC_ALL=C timeout --signal=TERM \
-    --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" "${remaining}" \
-    stat --printf='%f:%u:%g:%h:%s:%y' -- "${directory}" 2>/dev/null)" \
-    || command_status=$?
-  case "${command_status}" in
-    0) ;;
-    124|137) return 2 ;;
-    *) return 3 ;;
-  esac
-}
-
-transfer_trees_equal() {
-  local -r expected="${1}" actual="${2}"
-  local remaining rsync_status=0 head_status=0 diagnostic_status=0
-  local expected_root actual_root comparison direction comparison_source \
-    comparison_target
-  local difference="${transfer_transaction}/tree-comparison"
-  local capture="${transfer_transaction}/tree-comparison.stderr"
-  local fifo="${transfer_transaction}/tree-comparison.stderr.fifo"
-  local -a directions=() statuses=() rsync_options=()
-
-  transfer_directory_root_state "${expected}" || return $?
-  expected_root="${TRANSFER_DIRECTORY_ROOT_STATE}"
-  transfer_directory_root_state "${actual}" || return $?
-  actual_root="${TRANSFER_DIRECTORY_ROOT_STATE}"
-  [[ "${expected_root}" == "${actual_root}" ]] || return 1
-
-  for comparison in metadata content; do
-    directions=(forward)
-    case "${comparison}" in
-      metadata)
-        rsync_options=(-aHn --modify-window=-1 --numeric-ids)
-        directions+=(reverse)
-        ;;
-      content)
-        rsync_options=(-rlHnc)
-        ;;
-    esac
-    for direction in "${directions[@]}"; do
-      comparison_source="${expected}"
-      comparison_target="${actual}"
-      if [[ "${direction}" == reverse ]]; then
-        comparison_source="${actual}"
-        comparison_target="${expected}"
-      fi
-      remaining=$(( transfer_deadline - BASH_MONOSECONDS ))
-      (( remaining > 0 )) || return 2
-      : > "${difference}" || return 3
-      statuses=()
-      diagnostic_status=0
-      set +e
-      LC_ALL=C bounded_stderr_run "${capture}" "${fifo}" \
-          "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" \
-          timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-            "${remaining}" rsync "${rsync_options[@]}" --delete \
-              --itemize-changes --out-format=x -- \
-              "${comparison_source}/" "${comparison_target}/" \
-        | head -c 1 > "${difference}"
-      statuses=("${PIPESTATUS[@]}")
-      set -e
-      (( ${#statuses[@]} == 2 )) || return 3
-      rsync_status="${statuses[0]}"
-      head_status="${statuses[1]}"
-      bounded_stderr_emit "${capture}" \
-        "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" || diagnostic_status=$?
-      case "${diagnostic_status}" in
-        0) ;;
-        2) return 4 ;;
-        *) return 3 ;;
-      esac
-      rm -f -- "${capture}" || return 3
-      (( head_status == 0 )) || return 3
-      case "${rsync_status}" in
-        0) ;;
-        124|137) return 2 ;;
-        141)
-          [[ -s "${difference}" ]] && return 1
-          return 3
-          ;;
-        *) return 3 ;;
-      esac
-      [[ ! -s "${difference}" ]] || return 1
-    done
-  done
-}
-
-transfer_publication_manifest_write() {
-  local -r directory="${1}" phase="${2}" entry="${3}" recovery="${4}"
-  local -r operation_deadline="${5:-${transfer_deadline}}"
-  local -r manifest="${directory}/publication" \
-    temporary="${directory}/publication.tmp"
-  local remaining=$(( operation_deadline - BASH_MONOSECONDS )) status=0
-
-  (( remaining > 0 )) || return 2
-  # shellcheck disable=SC2016  # child script receives values as positional args
-  timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-    "${remaining}" bash -c '
-      set -euo pipefail
-      temporary=$1
-      manifest=$2
-      directory=$3
-      shift 3
-      rm -f -- "${temporary}"
-      ( set -o noclobber
-        umask 077
-        printf "%s\0" "$@" > "${temporary}"
-      )
-      chmod 0600 -- "${temporary}"
-      sync -f -- "${temporary}"
-      mv -T -- "${temporary}" "${manifest}"
-      sync -f -- "${directory}"
-    ' _ "${temporary}" "${manifest}" "${directory}" \
-      'version=1' "phase=${phase}" "target=${target}" \
-      "entry=${entry}" "candidate_identity=${candidate_identity}" \
-      "previous_type=${target_original_type}" \
-      "previous_identity=${target_original_identity}" \
-      "recovery=${recovery}" || status=$?
-  case "${status}" in
-    0) return 0 ;;
-    124|137) return 2 ;;
-    *) return 1 ;;
-  esac
-}
-
-transfer_retain_previous_target() {
-  local retained_identity
-  local -r candidate_parent="${candidate%/*}"
-
-  transfer_deadline_capture TRANSFER_RECOVERY_DIRECTORY mktemp -d \
-    --tmpdir="${target_parent}" '.virtdev-transfer-recovery.XXXXXXXX' \
-    || return 1
-  transfer_deadline_run chmod 0700 -- "${TRANSFER_RECOVERY_DIRECTORY}" \
-    && transfer_deadline_run sync -f -- "${target_parent}" || return 1
-  TRANSFER_RECOVERY_ENTRY="${TRANSFER_RECOVERY_DIRECTORY}/previous"
-  transfer_publication_manifest_write "${TRANSFER_RECOVERY_DIRECTORY}" \
-    retaining "${TRANSFER_RECOVERY_ENTRY}" "${TRANSFER_RECOVERY_DIRECTORY}" \
-    || return 1
-  transfer_deadline_run mv -T -- "${candidate}" "${TRANSFER_RECOVERY_ENTRY}" \
-    || return 1
-  transfer_deadline_run sync -f -- "${TRANSFER_RECOVERY_DIRECTORY}" \
-    && transfer_deadline_run sync -f -- "${candidate_parent}" || return 1
-  transfer_deadline_capture retained_identity stat -c '%d:%i' -- \
-    "${TRANSFER_RECOVERY_ENTRY}" 2>/dev/null || return 1
-  [[ "${retained_identity}" == "${target_original_identity}" ]] || return 1
-  transfer_publication_manifest_write "${TRANSFER_RECOVERY_DIRECTORY}" \
-    retained "${TRANSFER_RECOVERY_ENTRY}" "${TRANSFER_RECOVERY_DIRECTORY}" \
-    && transfer_deadline_run sync -f -- "${target_parent}"
 }
 
 printf >&2 'Capturing a bounded download from %s...\n' "${project}"
@@ -967,15 +654,17 @@ effective_archive_limit=$(( available_bytes - transfer_free_space_reserve ))
 
 remote_tar=$'set -euo pipefail\nIFS= read -r -d "" path || exit 64\ntrailing=0\nif [[ "${path}" != / && "${path}" == */ ]]; then\n  trailing=1\n  while [[ "${path}" != / && "${path}" == */ ]]; do path="${path%/}"; done\nfi\n[[ "${path}" != / ]] || exit 65\nbase="${path##*/}"\nparent="${path%/*}"\n[[ -n "${parent}" ]] || parent=/\n[[ -n "${base}" && "${base}" != . && "${base}" != .. ]] || exit 65\ncd -- "${parent}" || exit 66\n[[ -e "${base}" || -L "${base}" ]] || exit 67\nif (( trailing )) && { [[ ! -d "${base}" ]] || [[ -L "${base}" ]]; }; then exit 68; fi\nif [[ ! -d "${base}" && ! -f "${base}" && ! -L "${base}" ]]; then exit 69; fi\nprintf "%s\\0" "${base}" | /usr/bin/tar --create --file=- --one-file-system --null --verbatim-files-from --files-from=- --transform="flags=rh;s,^[^/]*,payload/item,"'
 
+declare -a download_argv=()
+ssh_transport_argv download_argv batch "${project}" "${VIRTDEV_SSH_KEY}" "${port}" /dev/null
+download_command=''
+ssh_remote_command_encode download_command bash -c "${remote_tar}"
 remaining=''
 transfer_remaining remaining
 set +e
-# shellcheck disable=SC2154  # helper directory provided by import
 LC_ALL=C bounded_stderr_run "${capture_stderr}" "${capture_stderr_fifo}" \
     "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" \
     timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-      "${remaining}" "${virtdev_bin_directory}/virtdev-ssh" \
-      "${project}" -- bash -c "${remote_tar}" \
+      "${remaining}" "${download_argv[@]}" "${remote}" "${download_command}" \
     < "${request}" \
   | head -c "$(( effective_archive_limit + 1 ))" > "${archive}"
 capture_status=("${PIPESTATUS[@]}")
@@ -1227,7 +916,7 @@ source_item="${payload}/item"
     && ( -e "${source_item}" || -L "${source_item}" ) ]] \
   || error 14 <<<'Download archive did not produce its exact payload root'
 if find "${extract_directory}" -mindepth 1 -maxdepth 1 \
-    ! -name payload -print -quit | grep -q .; then
+    ! -name payload -print -quit | grep . >/dev/null; then
   error 14 <<<'Download archive produced data outside its payload root'
 fi
 
@@ -1300,8 +989,7 @@ transfer_du_value_checked extracted_allocated "${payload}" extracted
 stable_parent="${transfer_transaction}/stable"
 TRANSFER_COPY_ENTRIES=''
 TRANSFER_COPY_BYTES=''
-transfer_copy_tree "${payload}" "${stable_parent}" 'download stabilization' \
-  strip-setid
+transfer_copy_tree "${payload}" "${stable_parent}" 'download stabilization'
 (( TRANSFER_COPY_ENTRIES == extracted_entries \
     && TRANSFER_COPY_BYTES == logical_bytes_captured )) \
   || error 14 <<<'Download changed between archive validation and stabilization'
@@ -1343,340 +1031,23 @@ if (( remote_trailing )) && [[ "${source_type}" != directory ]]; then
   error 14 <<<'A remote path ending in slash did not resolve to a real directory'
 fi
 
-if (( remote_trailing )); then
-  target="${dest_absolute}"
-elif (( dest_initial_directory )); then
-  target="${dest_absolute%/}/${remote_basename}"
-else
-  target="${dest_absolute}"
-fi
-[[ "${target}" != / && ! -L "${target}" ]] \
-  || error 15 <<<"Unsafe host publication target: ${target}"
-target_parent="${target%/*}"
-[[ -n "${target_parent}" ]] || target_parent=/
-[[ -d "${target_parent}" && ! -L "${target_parent}" ]] \
-  || error 15 <<<"Host publication parent changed or is unsafe: ${target_parent}"
-
-lock_acquire_transfer_target "${target}"
-
-transaction_device=''
-target_parent_device=''
-stat_status=0
-transfer_deadline_capture transaction_device stat -c '%d' -- \
-  "${transfer_transaction}" || stat_status=$?
-case "${stat_status}" in
-  0) ;;
-  124|137) error 12 <<<'Transfer-stage filesystem inspection exceeded the deadline' ;;
-  *) error 15 <<<'Could not inspect transfer-stage filesystem' ;;
-esac
-stat_status=0
-transfer_deadline_capture target_parent_device stat -c '%d' -- \
-  "${target_parent}" || stat_status=$?
-case "${stat_status}" in
-  0) ;;
-  124|137) error 12 <<<'Publication filesystem inspection exceeded the deadline' ;;
-  *) error 15 <<<'Could not inspect publication filesystem' ;;
-esac
-[[ "${transaction_device}" == "${target_parent_device}" ]] \
-  || error 15 <<<'Atomic download publication cannot cross filesystems'
-
-target_exists=0
-[[ -e "${target}" || -L "${target}" ]] && target_exists=1
-candidate="${stable_item}"
-target_original_type=''
-target_original_identity=''
-target_original_semantic=''
-target_original_entries=''
-target_original_bytes=''
-target_baseline=''
-if (( target_exists )); then
-  [[ ! -L "${target}" ]] \
-    || error 15 <<<"Refusing to replace a symlink host target: ${target}"
-  if [[ -d "${target}" ]]; then
-    target_original_type=directory
-    [[ "${source_type}" == directory ]] \
-      || error 15 <<<"Cannot merge a non-directory download into: ${target}"
-    baseline_parent="${transfer_transaction}/baseline"
-    transfer_copy_tree "${target}" "${baseline_parent}" \
-      'existing destination stabilization' reject-xattrs
-    target_original_identity="${TRANSFER_COPY_DEVICE}:${TRANSFER_COPY_INODE}"
-    target_original_entries="${TRANSFER_COPY_ENTRIES}"
-    target_original_bytes="${TRANSFER_COPY_BYTES}"
-    target_baseline="${baseline_parent}/tree"
-    clone_parent="${transfer_transaction}/clone"
-    transfer_copy_tree "${target_baseline}" "${clone_parent}" \
-      'existing destination clone'
-    clone_allocated=''
-    transfer_du_value_checked clone_allocated "${clone_parent}/tree" clone
-    merge_ceiling=$((
-      clone_allocated + stable_allocated + transfer_stage_overhead
-    ))
-    (( merge_ceiling <= VIRTDEV_TRANSFER_MAX_ALLOCATED_BYTES )) \
-      || error 11 <<<'Private destination merge would exceed its allocated-byte ceiling'
-    transaction_remaining=''
-    transfer_transaction_remaining_checked transaction_remaining \
-      'destination merge preflight'
-    overlay_ceiling=$(( stable_allocated + transfer_stage_overhead ))
-    (( overlay_ceiling <= transaction_remaining )) \
-      || error 11 <<<'Private destination merge would exceed the aggregate transaction budget'
-    remaining=''
-    transfer_remaining remaining
-    overlay_status=0
-    timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-      "${remaining}" rsync -aHS --safe-links --delay-updates -- \
-      "${stable_item}/" "${clone_parent}/tree/" || overlay_status=$?
-    case "${overlay_status}" in
-      0) ;;
-      124|137) error 12 <<<'Destination merge exceeded the transfer deadline' ;;
-      *) error 15 <<<"Could not build a private destination merge (rsync ${overlay_status})" ;;
-    esac
-    publish_parent="${transfer_transaction}/publish"
-    transfer_copy_tree "${clone_parent}/tree" "${publish_parent}" \
-      'merged destination validation'
-    candidate="${publish_parent}/tree"
-  elif [[ "${source_type}" == directory ]]; then
-    error 15 <<<"Cannot replace a non-directory host target with a directory: ${target}"
-  elif [[ -f "${target}" ]]; then
-    target_original_type='file'
-    target_state_status=0
-    transfer_file_state "${target}" || target_state_status=$?
-    case "${target_state_status}" in
-      0)
-        target_original_identity="${TRANSFER_FILE_IDENTITY}"
-        target_original_semantic="${TRANSFER_FILE_SEMANTIC}"
-        ;;
-      1) error 15 <<<'Existing host file changed or exceeded the validation bound' ;;
-      2) error 12 <<<'Existing host file validation exceeded the transfer deadline' ;;
-      4) error 11 <<<'Existing host file diagnostics exceeded their output budget' ;;
-      5) error 15 <<<'Existing host file has extended attributes or ACLs that cannot be preserved' ;;
-      *) error 15 <<<'Could not capture a stable existing host file' ;;
-    esac
-  else
-    error 15 <<<"Host publication target has an unsupported type: ${target}"
-  fi
-fi
-
-candidate_allocated=''
-transfer_du_value_checked candidate_allocated "${candidate}" candidate
-(( candidate_allocated <= VIRTDEV_TRANSFER_MAX_ALLOCATED_BYTES )) \
-  || error 11 <<<'Publication candidate exceeded its allocated-byte budget'
-
-publish_mode=noreplace
-(( target_exists )) && publish_mode=exchange
-stat_status=0
-transfer_deadline_capture candidate_identity stat -c '%d:%i' -- \
-  "${candidate}" 2>/dev/null || stat_status=$?
-case "${stat_status}" in
-  0) ;;
-  124|137) error 12 <<<'Publication candidate inspection exceeded the deadline' ;;
-  *) error 15 <<<'Could not bind the publication candidate identity' ;;
-esac
-[[ "${candidate_identity}" =~ ^[0-9]+:[0-9]+$ ]] \
-  || error 15 <<<'Could not parse the publication candidate identity'
-manifest_status=0
-transfer_publication_manifest_write "${transfer_transaction}" prepared \
-  "${candidate}" '' || manifest_status=$?
-case "${manifest_status}" in
-  0) ;;
-  2) error 12 <<<'Publication manifest preparation exceeded the deadline' ;;
-  *) error 15 <<<'Could not durably prepare the publication manifest' ;;
-esac
-transfer_transaction_budget_checked 'publication preparation'
-(( ! target_exists )) || transfer_preserve_transaction=1
+# Preserve the stage on a signal or uncertain result. The kernel makes
+# the final absence check atomically even if another writer ignored our lock.
+transfer_preserve_transaction=1
 publish_status=0
-transfer_publication_run "${publish_helper}" "${publish_mode}" \
-  "${candidate}" "${target}" \
+transfer_publication_run "${publish_helper}" noreplace "${stable_item}" "${target}" \
   || publish_status=$?
 case "${publish_status}" in
-  0) ;;
-  1)
+  0) transfer_preserve_transaction=0 ;;
+  1|3)
     transfer_preserve_transaction=0
-    error 15 <<<'Host publication failed before the target was changed'
-    ;;
-  2)
-    transfer_preserve_transaction=1
-    transfer_publication_manifest_write "${transfer_transaction}" \
-      publication-uncertain "${candidate}" '' || true
-    error 16 <<MESSAGE
-The completed download reached '${target}', but its post-publication sync failed.
-The transaction was preserved for recovery inspection.
-MESSAGE
-    ;;
-  3)
-    if (( target_exists )); then
-      transfer_publication_manifest_write "${transfer_transaction}" \
-        publication-uncertain "${candidate}" '' || true
-      error 16 <<MESSAGE
-Existing-target publication returned an indeterminate conflict status.
-The target and complete transaction were preserved for recovery: ${target}
-MESSAGE
-    fi
-    transfer_preserve_transaction=0
-    error 15 <<<"Host publication target appeared during transfer: ${target}"
+    error 15 <<<"Could not create a new download target: ${target}"
     ;;
   "${transfer_publication_not_started}")
     transfer_preserve_transaction=0
-    error 12 <<MESSAGE
-The transfer deadline expired before publication began. The host target was not changed:
-${target}
-MESSAGE
+    error 12 <<<'Transfer deadline expired before publication'
     ;;
-  124|137)
-    transfer_preserve_transaction=1
-    transfer_publication_manifest_write "${transfer_transaction}" \
-      publication-uncertain "${candidate}" '' || true
-    error 16 <<MESSAGE
-Publication exceeded the transfer deadline and its rename state is unknown.
-The target and complete transaction were preserved for recovery: ${target}
-MESSAGE
-    ;;
-  *)
-    transfer_preserve_transaction=1
-    transfer_publication_manifest_write "${transfer_transaction}" \
-      publication-uncertain "${candidate}" '' || true
-    error 16 <<MESSAGE
-Publication ended with indeterminate status ${publish_status}.
-The target and complete transaction were preserved for recovery: ${target}
-MESSAGE
-    ;;
+  2) error 16 <<<"Published ${target}, but the final sync failed. Inspect before retrying." ;;
+  *) error 16 <<<"Publication uncertain. Inspect ${target} and the preserved stage before retrying." ;;
 esac
-transfer_publication_manifest_write "${transfer_transaction}" published \
-  "${candidate}" '' || {
-  transfer_preserve_transaction=1
-  error 16 <<MESSAGE
-The completed download reached '${target}', but its recovery manifest could not
-be updated durably. The target and transaction were preserved for inspection.
-MESSAGE
-}
-
-if (( target_exists )); then
-  validation_status=0
-  validation_detail='existing host target changed during publication'
-  transaction_status=0
-  transfer_transaction_budget 'post-publication validation' \
-    || transaction_status=$?
-  case "${transaction_status}" in
-    0) ;;
-    1) validation_status=4 ;;
-    2) validation_status=2 ;;
-    *) validation_status=3 ;;
-  esac
-  if (( validation_status == 0 )); then
-    case "${target_original_type}" in
-      directory)
-        displaced_parent="${transfer_transaction}/displaced"
-        transfer_copy_tree_for_validation "${candidate}" "${displaced_parent}" \
-          reject-xattrs \
-          || validation_status=$?
-        if (( validation_status == 0 )) \
-            && [[ "${TRANSFER_VALIDATION_DEVICE}:${TRANSFER_VALIDATION_INODE}" \
-                != "${target_original_identity}" \
-              || "${TRANSFER_VALIDATION_ENTRIES}" != "${target_original_entries}" \
-              || "${TRANSFER_VALIDATION_BYTES}" != "${target_original_bytes}" ]]; then
-          validation_status=1
-        fi
-        if (( validation_status == 0 )); then
-          transfer_trees_equal "${target_baseline}" \
-            "${displaced_parent}/tree" || validation_status=$?
-        fi
-        ;;
-      file)
-        transfer_file_state "${candidate}" || validation_status=$?
-        if (( validation_status == 0 )) \
-            && [[ "${TRANSFER_FILE_IDENTITY}" != "${target_original_identity}" \
-              || "${TRANSFER_FILE_SEMANTIC}" != "${target_original_semantic}" ]]; then
-          validation_status=1
-        fi
-        ;;
-      *) validation_status=3 ;;
-    esac
-  fi
-
-  if (( validation_status != 0 )); then
-    case "${validation_status}" in
-      1) validation_detail='existing host target changed during publication' ;;
-      2) validation_detail='existing host target validation exceeded the deadline' ;;
-      4) validation_detail='existing host target validation exceeded a resource limit' ;;
-      5) validation_detail='existing host target gained unsupported extended attributes or ACLs' ;;
-      *) validation_detail='existing host target could not be validated after publication' ;;
-    esac
-    transfer_recovery_begin
-    live_candidate_identity=''
-    stat_status=0
-    transfer_recovery_capture live_candidate_identity stat -c '%d:%i' -- \
-      "${target}" 2>/dev/null || stat_status=$?
-    (( stat_status == 0 )) || error 16 <<MESSAGE
-${validation_detail^}, and the provisional target identity is unknown.
-The displaced target and transaction were preserved for recovery.
-MESSAGE
-    if [[ "${live_candidate_identity}" != "${candidate_identity}" ]]; then
-      error 16 <<MESSAGE
-${validation_detail^}, and another writer replaced the provisional target.
-The displaced target and transaction were preserved for recovery.
-MESSAGE
-    fi
-
-    transfer_publication_manifest_write "${transfer_transaction}" \
-      rollback-pending "${candidate}" '' "${transfer_recovery_deadline}" \
-      || true
-    rollback_status=0
-    transfer_recovery_run "${publish_helper}" exchange \
-      "${candidate}" "${target}" \
-      || rollback_status=$?
-    case "${rollback_status}" in
-      0)
-        transfer_publication_manifest_write "${transfer_transaction}" \
-          rolled-back "${candidate}" '' "${transfer_recovery_deadline}" \
-          || error 16 <<MESSAGE
-${validation_detail^}. The original target was restored durably, but the
-preserved transaction manifest could not be updated durably.
-MESSAGE
-        rollback_exit=15
-        (( validation_status != 2 )) || rollback_exit=12
-        (( validation_status != 4 )) || rollback_exit=11
-        error "${rollback_exit}" <<MESSAGE
-${validation_detail^}. The original target was restored durably.
-The rejected download transaction was preserved for inspection.
-MESSAGE
-        ;;
-      *)
-        error 16 <<MESSAGE
-${validation_detail^}, and its rollback could not be proven durable.
-The complete transaction was preserved for recovery.
-MESSAGE
-        ;;
-    esac
-  fi
-  transfer_publication_manifest_write "${transfer_transaction}" validated \
-    "${candidate}" '' || error 16 <<MESSAGE
-The previous target was validated, but the recovery manifest could not be
-updated durably. The target and transaction were preserved for inspection.
-MESSAGE
-  TRANSFER_RECOVERY_DIRECTORY=''
-  TRANSFER_RECOVERY_ENTRY=''
-  if ! transfer_retain_previous_target; then
-    if [[ -n "${TRANSFER_RECOVERY_DIRECTORY}" ]]; then
-      transfer_publication_manifest_write "${transfer_transaction}" \
-        retention-uncertain "${candidate}" \
-        "${TRANSFER_RECOVERY_DIRECTORY}" || true
-    fi
-    error 16 <<MESSAGE
-The new target was validated, but the displaced target could not be retained
-durably. Inspect the transaction and recovery sibling before any cleanup:
-${transfer_transaction}
-${TRANSFER_RECOVERY_DIRECTORY:-recovery sibling was not created}
-MESSAGE
-  fi
-  transfer_publication_manifest_write "${transfer_transaction}" retained \
-    "${TRANSFER_RECOVERY_ENTRY}" "${TRANSFER_RECOVERY_DIRECTORY}" \
-    || error 16 <<MESSAGE
-The displaced target was retained at '${TRANSFER_RECOVERY_ENTRY}', but the
-transaction manifest could not be updated durably. Both locations were kept.
-MESSAGE
-  transfer_preserve_transaction=0
-  printf >&2 'Previous host target retained for recovery: %s\n' \
-    "${TRANSFER_RECOVERY_ENTRY}"
-fi
-
-printf >&2 'Downloaded %s entries (%s logical bytes) from %s.\n' \
-  "${extracted_entries}" "${logical_bytes_captured}" "${project}"
+printf >&2 'Downloaded to %s\n' "${target}"

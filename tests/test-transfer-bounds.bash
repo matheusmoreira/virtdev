@@ -18,14 +18,11 @@ trap cleanup EXIT
 
 fixture_bin="${test_tmp}/bin"
 command_fixture_bin="${test_tmp}/command-bin"
-mutation_bin="${test_tmp}/mutation-bin"
-stat_bin="${test_tmp}/stat-bin"
 find_bin="${test_tmp}/find-bin"
-sync_stall_bin="${test_tmp}/sync-stall-bin"
 virtdev_home="${test_tmp}/virtdev"
 ssh_key="${test_tmp}/id"
-mkdir -p "${fixture_bin}" "${command_fixture_bin}" "${mutation_bin}" \
-  "${stat_bin}" "${find_bin}" "${sync_stall_bin}" \
+mkdir -p "${fixture_bin}" "${command_fixture_bin}" \
+  "${find_bin}" \
   "${virtdev_home}/projects/probe" \
   "${test_tmp}/archive-source"
 cp "${repository}/tests/fixtures/ssh-backup" "${fixture_bin}/ssh"
@@ -68,15 +65,10 @@ chmod +x "${fixture_bin}/ssh" "${fixture_bin}/systemctl" \
 cp "${repository}/tests/fixtures/ssh-command" "${command_fixture_bin}/ssh"
 cp "${repository}/tests/fixtures/systemctl" "${command_fixture_bin}/systemctl"
 chmod +x "${command_fixture_bin}/ssh" "${command_fixture_bin}/systemctl"
-cp "${repository}/tests/fixtures/rsync-mutate-target" \
-  "${mutation_bin}/rsync"
-chmod 755 "${mutation_bin}/rsync"
-cp "${repository}/tests/fixtures/stat-hang-displaced" "${stat_bin}/stat"
-cp "${repository}/tests/fixtures/find-transfer" "${find_bin}/find"
-cp "${repository}/tests/fixtures/sync-stall-counted" \
-  "${sync_stall_bin}/sync"
-chmod 755 "${stat_bin}/stat" "${find_bin}/find" \
-  "${sync_stall_bin}/sync"
+install -m755 "${repository}/tests/fixtures/find-transfer" "${find_bin}/find"
+mkdir -p "${test_tmp}/config/virtdev/triggers"
+printf '#!/bin/sh\nexit 1\n' > "${test_tmp}/config/virtdev/triggers/pre-ssh"
+chmod 700 "${test_tmp}/config/virtdev/triggers/pre-ssh"
 printf '2222\n' > "${virtdev_home}/projects/probe/port"
 printf 'ssh-host-identity=1\n' \
   > "${virtdev_home}/projects/probe/guest-contract"
@@ -116,31 +108,6 @@ run_transfer() {
     "${repository}/bin/virtdev-transfer" probe ":${source}" "${destination}"
 }
 
-publication_value() {
-  local -r manifest="${1}" key="${2}"
-  local record
-
-  while IFS= read -r -d '' record; do
-    if [[ "${record}" == "${key}="* ]]; then
-      printf '%s\n' "${record#*=}"
-      return 0
-    fi
-  done < "${manifest}"
-  return 1
-}
-
-recovery_entry_from_output() {
-  local -r output="${1}"
-  local line
-
-  [[ "$(grep -Fc 'Previous host target retained for recovery: ' \
-    "${output}")" == 1 ]] || return 1
-  line="$(grep -F 'Previous host target retained for recovery: ' \
-    "${output}")" || return 1
-  printf '%s\n' \
-    "${line#Previous host target retained for recovery: }"
-}
-
 printf 'payload\n' > "${test_tmp}/archive-source/item"
 tar -C "${test_tmp}/archive-source" -cf "${test_tmp}/file.tar" \
   --transform='s,^item$,payload/item,' item
@@ -163,7 +130,7 @@ if (( status != 0 )) || [[ ! -f "${destination}" ]] \
   exit 1
 fi
 if find "${test_tmp}" -maxdepth 2 -type d \
-    -name '.virtdev-transfer.*' -print -quit | grep -q .; then
+    -name '.virtdev-transfer.*' -print -quit | grep . >/dev/null; then
   printf 'successful download stranded its private stage\n' >&2
   exit 1
 fi
@@ -269,417 +236,39 @@ if (( status != 0 )) \
   cat "${test_tmp}/safe-mode.output" >&2
   exit 1
 fi
-merge_root="${test_tmp}/merge-root"
-merge_target="${merge_root}/remote-dir"
-mkdir -p "${merge_target}"
-printf 'keep\n' > "${merge_target}/keep"
-merge_identity="$(stat -c '%d:%i' -- "${merge_target}")"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir "${merge_root}" \
-  >"${test_tmp}/merge.output" 2>&1 || status=$?
-if (( status != 0 )) || [[ "$(< "${merge_target}/keep")" != keep ]] \
-    || [[ "$(< "${merge_target}/new")" != new \
-      || "$(stat -c '%i' -- "${merge_target}/hard-one")" \
-        != "$(stat -c '%i' -- "${merge_target}/hard-two")" ]]; then
-  printf 'atomic existing-directory merge failed (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/merge.output" >&2
-  exit 1
-fi
-merge_recovery_entry="$(recovery_entry_from_output \
-  "${test_tmp}/merge.output")" || {
-  printf 'existing-directory merge did not report its recovery entry\n' >&2
-  exit 1
-}
-merge_recovery_directory="${merge_recovery_entry%/*}"
-merge_manifest="${merge_recovery_directory}/publication"
-if [[ ! -d "${merge_recovery_entry}" \
-      || "$(< "${merge_recovery_entry}/keep")" != keep \
-      || -e "${merge_recovery_entry}/new" \
-      || "$(stat -c '%d:%i' -- "${merge_recovery_entry}")" \
-        != "${merge_identity}" \
-      || "$(stat -c '%a' -- "${merge_recovery_directory}")" != 700 \
-      || "$(stat -c '%a' -- "${merge_manifest}")" != 600 \
-      || "$(publication_value "${merge_manifest}" phase)" != retained \
-      || "$(publication_value "${merge_manifest}" target)" \
-        != "${merge_target}" \
-      || "$(publication_value "${merge_manifest}" entry)" \
-        != "${merge_recovery_entry}" \
-      || "$(publication_value "${merge_manifest}" previous_type)" \
-        != directory \
-      || "$(publication_value "${merge_manifest}" previous_identity)" \
-        != "${merge_identity}" ]]; then
-  printf 'existing-directory recovery state was incomplete or ambiguous\n' >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${merge_recovery_directory}"
-
-xattr_root="${test_tmp}/xattr-root"
-xattr_target="${xattr_root}/remote-dir"
-mkdir -p "${xattr_target}"
-printf 'protected\n' > "${xattr_target}/protected"
-setfattr -n user.virtdev-test -v retained -- "${xattr_target}/protected"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir "${xattr_root}" \
-  >"${test_tmp}/xattr.output" 2>&1 || status=$?
-if (( status != 15 )) || [[ -e "${xattr_target}/new" ]] \
-    || [[ "$(getfattr --only-values -n user.virtdev-test -- \
-      "${xattr_target}/protected" 2>/dev/null)" != retained ]] \
-    || find "${xattr_root}" -maxdepth 1 -type d \
-      -name '.virtdev-transfer.*' -print -quit | grep -q .; then
-  printf 'merge did not reject unpreservable host access metadata (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/xattr.output" >&2
-  exit 1
-fi
-
-trailing_target="${test_tmp}/trailing-target"
-mkdir "${trailing_target}"
-printf 'existing\n' > "${trailing_target}/existing"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir/ "${trailing_target}" \
-  >"${test_tmp}/trailing.output" 2>&1 || status=$?
-if (( status != 0 )) || [[ "$(< "${trailing_target}/existing")" != existing ]] \
-    || [[ "$(< "${trailing_target}/new")" != new ]]; then
-  printf 'trailing-slash directory merge failed (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/trailing.output" >&2
-  exit 1
-fi
-trailing_recovery_entry="$(recovery_entry_from_output \
-  "${test_tmp}/trailing.output")" || {
-  printf 'trailing merge did not report its recovery entry\n' >&2
-  exit 1
-}
-rm -rf --one-file-system -- "${trailing_recovery_entry%/*}"
-
-printf 'replacement\n' > "${test_tmp}/archive-source/item"
-tar -C "${test_tmp}/archive-source" -cf "${test_tmp}/replacement.tar" \
-  --transform='s,^item$,payload/item,' item
-printf 'old\n' > "${destination}"
-file_replacement_identity="$(stat -c '%d:%i' -- "${destination}")"
-status=0
-run_transfer "${test_tmp}/replacement.tar" file "${destination}" \
-  >"${test_tmp}/replacement.output" 2>&1 || status=$?
-if (( status != 0 )) || [[ "$(< "${destination}")" != replacement ]]; then
-  printf 'atomic existing-file replacement failed (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/replacement.output" >&2
-  exit 1
-fi
-file_recovery_entry="$(recovery_entry_from_output \
-  "${test_tmp}/replacement.output")" || {
-  printf 'existing-file replacement did not report its recovery entry\n' >&2
-  exit 1
-}
-file_recovery_directory="${file_recovery_entry%/*}"
-file_manifest="${file_recovery_directory}/publication"
-if [[ ! -f "${file_recovery_entry}" \
-      || "$(< "${file_recovery_entry}")" != old \
-      || "$(stat -c '%d:%i' -- "${file_recovery_entry}")" \
-        != "${file_replacement_identity}" \
-      || "$(publication_value "${file_manifest}" phase)" != retained \
-      || "$(publication_value "${file_manifest}" previous_type)" != file \
-      || "$(publication_value "${file_manifest}" previous_identity)" \
-        != "${file_replacement_identity}" ]]; then
-  printf 'existing-file recovery state was incomplete or ambiguous\n' >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${file_recovery_directory}"
-
-printf 'ok - overwrites publish complete candidates and retain exact recovery state\n'
-
-(
-  late_transfer_pid=''
-  late_release="${test_tmp}/late-fd.release"
-  # shellcheck disable=SC2329  # invoked by the EXIT trap
-  cleanup_late_transfer() {
-    : > "${late_release}"
-    if [[ "${late_transfer_pid}" =~ ^[0-9]+$ ]] \
-        && kill -0 "${late_transfer_pid}" 2>/dev/null; then
-      kill "${late_transfer_pid}" 2>/dev/null || true
-      wait "${late_transfer_pid}" 2>/dev/null || true
-    fi
-  }
-  trap cleanup_late_transfer EXIT
-
-  late_root="${test_tmp}/late-fd-root"
-  late_target="${late_root}/remote-dir"
-  late_counter="${test_tmp}/late-fd.counter"
-  late_ready="${test_tmp}/late-fd.ready"
-  mkdir -p "${late_target}"
-  printf 'keep\n' > "${late_target}/keep"
-  exec {late_fd}>> "${late_target}/keep"
+# An existing directory may receive one new child. Existing entries
+# (including symlinks) and directory merges leave all old bytes untouched.
+directory="${test_tmp}/container"
+mkdir "${directory}"
+run_transfer "${test_tmp}/directory.tar" remote-dir "${directory}"
+[[ "$(< "${directory}/remote-dir/new")" == new ]]
+printf 'keep\n' > "${directory}/remote-dir/new"
+ln -s downloaded "${test_tmp}/link"
+for target in "${directory}" "${destination}" "${test_tmp}/link"; do
   status=0
-  run_transfer "${test_tmp}/directory.tar" remote-dir "${late_root}" \
-    env PATH="${mutation_bin}:${fixture_bin}:${PATH}" \
-      TRANSFER_MUTATION_MODE=gate-second \
-      TRANSFER_MUTATION_COUNTER="${late_counter}" \
-      TRANSFER_MUTATION_READY="${late_ready}" \
-      TRANSFER_MUTATION_RELEASE="${late_release}" \
-    >"${test_tmp}/late-fd.output" 2>&1 &
-  late_transfer_pid=$!
-  for _ in {1..1000}; do
-    [[ -e "${late_ready}" ]] && break
-    kill -0 "${late_transfer_pid}" 2>/dev/null || break
-    sleep 0.01
-  done
-  if [[ ! -e "${late_ready}" ]] \
-      || ! kill -0 "${late_transfer_pid}" 2>/dev/null; then
-    printf 'late-writer validation gate did not become ready\n' >&2
-    cat "${test_tmp}/late-fd.output" >&2
-    exit 1
-  fi
-  printf 'late-writer\n' >&"${late_fd}"
-  exec {late_fd}>&-
-  : > "${late_release}"
-  wait "${late_transfer_pid}" || status=$?
-  late_transfer_pid=''
-
-  late_recovery_entry="$(recovery_entry_from_output \
-    "${test_tmp}/late-fd.output")" || {
-    printf 'late-writer transfer did not report retained recovery state\n' >&2
-    exit 1
-  }
-  if (( status != 0 )) \
-      || [[ "$(< "${late_target}/keep")" != keep \
-        || "$(< "${late_recovery_entry}/keep")" \
-          != $'keep\nlate-writer' \
-        || "$(publication_value \
-          "${late_recovery_entry%/*}/publication" phase)" != retained ]]; then
-    printf 'late writable descriptor update became unreachable (status %d)\n' \
-      "${status}" >&2
-    cat "${test_tmp}/late-fd.output" >&2
-    exit 1
-  fi
-  rm -rf --one-file-system -- "${late_recovery_entry%/*}"
-)
-
-printf 'ok - late writes through displaced handles remain named for recovery\n'
-
-nested_race_root="${test_tmp}/nested-race-root"
-nested_race_target="${nested_race_root}/remote-dir"
-mkdir -p "${nested_race_target}"
-printf 'keep\n' > "${nested_race_target}/keep"
-nested_race_marker="${test_tmp}/nested-race.marker"
+  run_transfer "${test_tmp}/directory.tar" remote-dir "${target}" >/dev/null 2>&1 || status=$?
+  (( status == 15 ))
+done
 status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir "${nested_race_root}" \
-  env PATH="${mutation_bin}:${fixture_bin}:${PATH}" \
-    TRANSFER_MUTATION_MODE=nested \
-    TRANSFER_MUTATION_TARGET="${nested_race_target}" \
-    TRANSFER_MUTATION_MARKER="${nested_race_marker}" \
-  >"${test_tmp}/nested-race.output" 2>&1 || status=$?
-nested_race_transaction="$(find "${nested_race_root}" -maxdepth 1 -type d \
-  -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) \
-    || [[ "$(< "${nested_race_target}/keep")" != writer-update \
-      || "$(< "${nested_race_target}/writer-added")" != writer-added \
-      || -e "${nested_race_target}/new" \
-      || -z "${nested_race_transaction}" ]]; then
-  printf 'nested destination race was not rolled back safely (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/nested-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${nested_race_transaction}"
-
-replacement_race_root="${test_tmp}/replacement-race-root"
-replacement_race_target="${replacement_race_root}/remote-dir"
-mkdir -p "${replacement_race_target}"
-printf 'original\n' > "${replacement_race_target}/original"
-replacement_race_marker="${test_tmp}/replacement-race.marker"
+run_transfer "${test_tmp}/directory.tar" remote-dir/ "${directory}" >/dev/null 2>&1 || status=$?
+(( status == 15 ))
+[[ "$(< "${directory}/remote-dir/new")" == keep && "$(< "${destination}")" == payload ]]
+[[ -L "${test_tmp}/link" && ! -e "${directory}/new" ]]
 status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir \
-  "${replacement_race_root}" \
-  env PATH="${mutation_bin}:${fixture_bin}:${PATH}" \
-    TRANSFER_MUTATION_MODE=replace \
-    TRANSFER_MUTATION_TARGET="${replacement_race_target}" \
-    TRANSFER_MUTATION_MARKER="${replacement_race_marker}" \
-  >"${test_tmp}/replacement-race.output" 2>&1 || status=$?
-replacement_race_transaction="$(find "${replacement_race_root}" \
-  -maxdepth 1 -type d -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) \
-    || [[ "$(< "${replacement_race_target}/replacement")" \
-        != writer-replacement \
-      || -e "${replacement_race_target}/new" \
-      || "$(< "${replacement_race_target}.writer-old/original")" != original \
-      || -z "${replacement_race_transaction}" ]]; then
-  printf 'destination replacement race was not rolled back safely (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/replacement-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${replacement_race_transaction}"
-
-file_mutation_library="${test_tmp}/publish-mutate-file.so"
-cc -std=c99 -shared -fPIC -Wall -Wextra -Wpedantic -Werror \
-  -o "${file_mutation_library}" \
-  "${repository}/tests/support/publish-mutate-file.c"
-
-hardlink_race_root="${test_tmp}/hardlink-race-root"
-hardlink_race_target="${hardlink_race_root}/remote-dir"
-hardlink_race_marker="${test_tmp}/hardlink-race.marker"
-mkdir -p "${hardlink_race_target}"
-: > "${hardlink_race_target}/one"
-: > "${hardlink_race_target}/two"
-touch -d '@1700000000.100000000' -- "${hardlink_race_target}"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir "${hardlink_race_root}" \
-  env LD_PRELOAD="${file_mutation_library}" \
-    TRANSFER_MUTATION_MODE=hardlink \
-    TRANSFER_MUTATION_TARGET="${hardlink_race_target}" \
-    TRANSFER_MUTATION_MARKER="${hardlink_race_marker}" \
-  >"${test_tmp}/hardlink-race.output" 2>&1 || status=$?
-hardlink_race_transaction="$(find "${hardlink_race_root}" -maxdepth 1 \
-  -type d -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) || [[ ! -e "${hardlink_race_marker}" \
-      || "$(stat -c '%i' -- "${hardlink_race_target}/one")" \
-        != "$(stat -c '%i' -- "${hardlink_race_target}/two")" \
-      || -e "${hardlink_race_target}/new" \
-      || -z "${hardlink_race_transaction}" ]]; then
-  printf 'introduced hardlink topology was not rolled back (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/hardlink-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${hardlink_race_transaction}"
-
-xattr_file_root="${test_tmp}/xattr-file-root"
-xattr_file_target="${xattr_file_root}/target"
-mkdir "${xattr_file_root}"
-printf 'old\n' > "${xattr_file_target}"
-setfattr -n user.virtdev-test -v retained -- "${xattr_file_target}"
-status=0
-run_transfer "${test_tmp}/replacement.tar" file "${xattr_file_target}" \
-  >"${test_tmp}/xattr-file.output" 2>&1 || status=$?
-if (( status != 15 )) || [[ "$(< "${xattr_file_target}")" != old \
-      || "$(getfattr --only-values -n user.virtdev-test -- \
-        "${xattr_file_target}" 2>/dev/null)" != retained ]] \
-    || find "${xattr_file_root}" -maxdepth 1 -type d \
-      -name '.virtdev-transfer.*' -print -quit | grep -q .; then
-  printf 'existing-file xattrs were not rejected before publication (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/xattr-file.output" >&2
-  exit 1
-fi
-
-xattr_race_root="${test_tmp}/xattr-race-root"
-xattr_race_target="${xattr_race_root}/target"
-xattr_race_marker="${test_tmp}/xattr-race.marker"
-mkdir "${xattr_race_root}"
-printf 'old\n' > "${xattr_race_target}"
-status=0
-run_transfer "${test_tmp}/replacement.tar" file "${xattr_race_target}" \
-  env LD_PRELOAD="${file_mutation_library}" \
-    TRANSFER_MUTATION_MODE=xattr \
-    TRANSFER_MUTATION_TARGET="${xattr_race_target}" \
-    TRANSFER_MUTATION_MARKER="${xattr_race_marker}" \
-  >"${test_tmp}/xattr-race.output" 2>&1 || status=$?
-xattr_race_transaction="$(find "${xattr_race_root}" -maxdepth 1 -type d \
-  -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) || [[ ! -e "${xattr_race_marker}" \
-      || "$(< "${xattr_race_target}")" != old \
-      || "$(getfattr --only-values -n user.virtdev-race -- \
-        "${xattr_race_target}" 2>/dev/null)" != writer \
-      || -z "${xattr_race_transaction}" ]]; then
-  printf 'xattr-only publication race was not rolled back (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/xattr-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${xattr_race_transaction}"
-
-printf 'old\n' > "${destination}"
-file_race_marker="${test_tmp}/file-race.marker"
-status=0
-run_transfer "${test_tmp}/replacement.tar" file "${destination}" \
-  env LD_PRELOAD="${file_mutation_library}" \
-    TRANSFER_MUTATION_TARGET="${destination}" \
-    TRANSFER_MUTATION_MARKER="${file_race_marker}" \
-  >"${test_tmp}/file-race.output" 2>&1 || status=$?
-file_race_transaction="$(find "${test_tmp}" -maxdepth 1 -type d \
-  -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) || [[ "$(< "${destination}")" != writer-update \
-      || -z "${file_race_transaction}" ]]; then
-  printf 'existing-file race was not rolled back safely (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/file-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${file_race_transaction}"
-
-nanosecond_root="${test_tmp}/nanosecond-race-root"
-nanosecond_target="${nanosecond_root}/remote-dir"
-nanosecond_marker="${test_tmp}/nanosecond-race.marker"
-mkdir -p "${nanosecond_target}"
-printf 'keep\n' > "${nanosecond_target}/keep"
-touch -d '@1700000000.100000000' -- "${nanosecond_target}"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir "${nanosecond_root}" \
-  env PATH="${mutation_bin}:${fixture_bin}:${PATH}" \
-    TRANSFER_MUTATION_MODE=root-mtime-ns \
-    TRANSFER_MUTATION_TARGET="${nanosecond_target}" \
-    TRANSFER_MUTATION_MARKER="${nanosecond_marker}" \
-    TRANSFER_MUTATION_MTIME='@1700000000.900000000' \
-  >"${test_tmp}/nanosecond-race.output" 2>&1 || status=$?
-nanosecond_transaction="$(find "${nanosecond_root}" -maxdepth 1 -type d \
-  -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) \
-    || [[ "$(stat -c '%y' -- "${nanosecond_target}")" \
-      != *'.900000000 '* \
-      || -e "${nanosecond_target}/new" \
-      || -z "${nanosecond_transaction}" ]]; then
-  printf 'same-second metadata race was not rolled back safely (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/nanosecond-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${nanosecond_transaction}"
-
-nested_nanosecond_root="${test_tmp}/nested-nanosecond-race-root"
-nested_nanosecond_target="${nested_nanosecond_root}/remote-dir"
-nested_nanosecond_marker="${test_tmp}/nested-nanosecond-race.marker"
-mkdir -p "${nested_nanosecond_target}"
-printf 'keep\n' > "${nested_nanosecond_target}/keep"
-touch -d '@1700000000.100000000' -- "${nested_nanosecond_target}/keep"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir \
-  "${nested_nanosecond_root}" \
-  env PATH="${mutation_bin}:${fixture_bin}:${PATH}" \
-    TRANSFER_MUTATION_MODE=nested-mtime-ns \
-    TRANSFER_MUTATION_TARGET="${nested_nanosecond_target}" \
-    TRANSFER_MUTATION_MARKER="${nested_nanosecond_marker}" \
-    TRANSFER_MUTATION_MTIME='@1700000000.900000000' \
-  >"${test_tmp}/nested-nanosecond-race.output" 2>&1 || status=$?
-nested_nanosecond_transaction="$(find "${nested_nanosecond_root}" \
-  -maxdepth 1 -type d -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 15 )) \
-    || [[ "$(stat -c '%y' -- "${nested_nanosecond_target}/keep")" \
-      != *'.900000000 '* \
-      || -e "${nested_nanosecond_target}/new" \
-      || -z "${nested_nanosecond_transaction}" ]]; then
-  printf 'nested same-second metadata race was not rolled back safely (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/nested-nanosecond-race.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${nested_nanosecond_transaction}"
-
-printf 'ok - existing-target races include nanosecond metadata changes\n'
-printf 'ok - existing-target races roll back without discarding writer data\n'
-printf 'ok - hardlink and access-metadata races roll back exactly\n'
-
+run_transfer "${test_tmp}/file.tar" file/ "${directory}/bad" >/dev/null 2>&1 || status=$?
+[[ "${status}" == 14 && ! -e "${directory}/bad" ]]
+printf 'ok - downloads refuse overwrite and merge, including a trailing source slash\n'
 sync_fault="${test_tmp}/publish-sync-fail.so"
 cc -shared -fPIC -Wall -Wextra -Werror \
   -o "${sync_fault}" "${repository}/tests/support/publish-sync-fail.c"
-printf 'pre-sync-failure\n' > "${destination}"
+destination="${test_tmp}/post-sync"
 status=0
-run_transfer "${test_tmp}/replacement.tar" file "${destination}" \
+run_transfer "${test_tmp}/file.tar" file "${destination}" \
   LD_PRELOAD="${sync_fault}" >"${test_tmp}/publish-sync.output" 2>&1 \
   || status=$?
 preserved_transaction="$(find "${test_tmp}" -maxdepth 2 -type d \
   -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 16 )) || [[ "$(< "${destination}")" != replacement ]] \
+if (( status != 16 )) || [[ "$(< "${destination}")" != payload ]] \
     || [[ -z "${preserved_transaction}" ]]; then
   printf 'committed publication sync failure was misclassified (status %d)\n' \
     "${status}" >&2
@@ -698,7 +287,7 @@ for publication_kind in absent existing; do
     printf 'unchanged\n' > "${pre_sync_destination}"
   fi
   status=0
-  run_transfer "${test_tmp}/replacement.tar" file \
+  run_transfer "${test_tmp}/file.tar" file \
     "${pre_sync_destination}" LD_PRELOAD="${pre_sync_fault}" \
     >"${test_tmp}/pre-sync-${publication_kind}.output" 2>&1 || status=$?
   if (( status != 15 )) \
@@ -706,7 +295,7 @@ for publication_kind in absent existing; do
       || [[ "${publication_kind}" == existing \
         && "$(< "${pre_sync_destination}")" != unchanged ]] \
       || find "${test_tmp}" -maxdepth 2 -type d \
-        -name '.virtdev-transfer.*' -print -quit | grep -q .; then
+        -name '.virtdev-transfer.*' -print -quit | grep . >/dev/null; then
     printf 'known-unpublished %s failure was misclassified (status %d)\n' \
       "${publication_kind}" "${status}" >&2
     cat "${test_tmp}/pre-sync-${publication_kind}.output" >&2
@@ -723,7 +312,7 @@ for stall_mode in before after; do
   stall_marker="${test_tmp}/publish-stall-${stall_mode}.marker"
   mkdir "${stall_root}"
   status=0
-  run_transfer "${test_tmp}/replacement.tar" file "${stall_destination}" \
+  run_transfer "${test_tmp}/file.tar" file "${stall_destination}" \
     env LD_PRELOAD="${publish_stall}" \
       PUBLISH_STALL_MODE="${stall_mode}" \
       PUBLISH_STALL_MARKER="${stall_marker}" \
@@ -735,7 +324,7 @@ for stall_mode in before after; do
         || -z "${stall_transaction}" ]] \
       || [[ "${stall_mode}" == before && -e "${stall_destination}" ]] \
       || [[ "${stall_mode}" == after \
-        && "$(< "${stall_destination}")" != replacement ]]; then
+        && "$(< "${stall_destination}")" != payload ]]; then
     printf '%s-rename publisher stall lost uncertainty (status %d)\n' \
       "${stall_mode}" "${status}" >&2
     cat "${test_tmp}/publish-stall-${stall_mode}.output" >&2
@@ -744,83 +333,17 @@ for stall_mode in before after; do
   rm -rf --one-file-system -- "${stall_transaction}"
 done
 
-printf 'ok - committed publication sync failures preserve recovery state\n'
-
-exchange_exit_fault="${test_tmp}/publish-exchange-then-exit.so"
-cc -std=c99 -shared -fPIC -Wall -Wextra -Wpedantic -Werror \
-  -o "${exchange_exit_fault}" \
-  "${repository}/tests/support/publish-exchange-then-exit.c"
-printf 'uncertain-old\n' > "${destination}"
-exchange_exit_marker="${test_tmp}/exchange-exit.marker"
-status=0
-run_transfer "${test_tmp}/replacement.tar" file "${destination}" \
-  LD_PRELOAD="${exchange_exit_fault}" \
-  TRANSFER_EXIT_AFTER_EXCHANGE_TARGET="${destination}" \
-  TRANSFER_EXIT_AFTER_EXCHANGE_MARKER="${exchange_exit_marker}" \
-  >"${test_tmp}/exchange-exit.output" 2>&1 || status=$?
-exchange_exit_transaction="$(find "${test_tmp}" -maxdepth 1 -type d \
-  -name '.virtdev-transfer.*' -print -quit)"
-exchange_exit_manifest="${exchange_exit_transaction}/publication"
-exchange_exit_entry=''
-[[ -z "${exchange_exit_transaction}" ]] \
-  || exchange_exit_entry="$(publication_value \
-    "${exchange_exit_manifest}" entry)"
-if (( status != 16 )) || [[ ! -e "${exchange_exit_marker}" \
-      || "$(< "${destination}")" != replacement \
-      || -z "${exchange_exit_transaction}" \
-      || ! -f "${exchange_exit_entry}" \
-      || "$(< "${exchange_exit_entry}")" != uncertain-old \
-      || "$(publication_value "${exchange_exit_manifest}" phase)" \
-        != publication-uncertain ]]; then
-  printf 'after-exchange publisher death lost recovery state (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/exchange-exit.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${exchange_exit_transaction}"
-
-printf 'ok - after-exchange publisher death preserves the displaced target\n'
-
-validation_timeout_root="${test_tmp}/validation-timeout-root"
-validation_timeout_target="${validation_timeout_root}/remote-dir"
-validation_timeout_ready="${test_tmp}/validation-timeout.ready"
-mkdir -p "${validation_timeout_target}"
-printf 'deadline-original\n' > "${validation_timeout_target}/keep"
-status=0
-run_transfer "${test_tmp}/directory.tar" remote-dir \
-  "${validation_timeout_root}" \
-  env PATH="${stat_bin}:${fixture_bin}:${PATH}" \
-    VIRTDEV_TRANSFER_TIMEOUT=3 \
-    TRANSFER_STAT_HANG_DISPLACED=1 \
-    TRANSFER_STAT_HANG_READY="${validation_timeout_ready}" \
-  >"${test_tmp}/validation-timeout.output" 2>&1 || status=$?
-validation_timeout_transaction="$(find "${validation_timeout_root}" \
-  -maxdepth 1 -type d -name '.virtdev-transfer.*' -print -quit)"
-if (( status != 12 )) || [[ ! -e "${validation_timeout_ready}" \
-      || "$(< "${validation_timeout_target}/keep")" != deadline-original \
-      || -e "${validation_timeout_target}/new" \
-      || -z "${validation_timeout_transaction}" \
-      || "$(publication_value \
-        "${validation_timeout_transaction}/publication" phase)" \
-        != rolled-back ]]; then
-  printf 'post-publication deadline was not reported after rollback (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/validation-timeout.output" >&2
-  exit 1
-fi
-rm -rf --one-file-system -- "${validation_timeout_transaction}"
-
-printf 'ok - post-publication validation deadlines return 12 after rollback\n'
+printf 'ok - publication failures preserve uncertain results\n'
 
 mkdir -p "${test_tmp}/oversize-source"
 head -c 1025 /dev/zero | tr '\0' x > "${test_tmp}/oversize-source/item"
 tar -C "${test_tmp}/oversize-source" -cf "${test_tmp}/oversize.tar" \
   --transform='s,^item$,payload/item,' item
-printf 'unchanged\n' > "${destination}"
+destination="${test_tmp}/oversize"
 status=0
 run_transfer "${test_tmp}/oversize.tar" file "${destination}" \
   >"${test_tmp}/oversize.output" 2>&1 || status=$?
-if (( status != 11 )) || [[ "$(< "${destination}")" != unchanged ]]; then
+if (( status != 11 )) || [[ -e "${destination}" ]]; then
   printf 'logical-byte overflow changed the destination (status %d)\n' \
     "${status}" >&2
   cat "${test_tmp}/oversize.output" >&2
@@ -1042,28 +565,6 @@ if (( status != 13 )) || [[ -e "${unsafe_destination}" ]]; then
   exit 1
 fi
 
-manifest_timeout_root="${test_tmp}/manifest-timeout-root"
-manifest_timeout_destination="${manifest_timeout_root}/destination"
-manifest_timeout_marker="${test_tmp}/manifest-timeout.marker"
-manifest_sync_count="${test_tmp}/manifest-sync.count"
-mkdir "${manifest_timeout_root}"
-status=0
-run_transfer "${test_tmp}/file.tar" file "${manifest_timeout_destination}" \
-  env PATH="${sync_stall_bin}:${fixture_bin}:${PATH}" \
-    SYNC_COUNT_FILE="${manifest_sync_count}" SYNC_STALL_CALL=1 \
-    SYNC_STALL_MARKER="${manifest_timeout_marker}" \
-    VIRTDEV_TRANSFER_TIMEOUT=3 \
-  >"${test_tmp}/manifest-timeout.output" 2>&1 || status=$?
-if (( status != 12 )) || [[ ! -e "${manifest_timeout_marker}" \
-      || -e "${manifest_timeout_destination}" ]] \
-    || find "${manifest_timeout_root}" -maxdepth 1 -type d \
-      -name '.virtdev-transfer.*' -print -quit | grep -q .; then
-  printf 'manifest publication escaped the total deadline (status %d)\n' \
-    "${status}" >&2
-  cat "${test_tmp}/manifest-timeout.output" >&2
-  exit 1
-fi
-
 status=0
 run_transfer "${test_tmp}/file.tar" file "${unsafe_destination}" \
   VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES=64 BACKUP_STDERR_BYTES=65 \
@@ -1113,7 +614,7 @@ if (( status != 11 )) || [[ -e "${pax_overflow_destination}" ]] \
       "${test_tmp}/pax-overflow.output" \
     || (( $(stat -c '%s' "${test_tmp}/pax-overflow.output") > 4096 )) \
     || find "${pax_overflow_root}" -maxdepth 1 -type d \
-      -name '.virtdev-transfer.*' -print -quit | grep -q .; then
+      -name '.virtdev-transfer.*' -print -quit | grep . >/dev/null; then
   printf 'real PAX diagnostics escaped the host tar output bound (status %d)\n' \
     "${status}" >&2
   cat "${test_tmp}/pax-overflow.output" >&2
@@ -1152,7 +653,7 @@ for phase in path-listing entry-accounting extraction; do
         "${test_tmp}/host-tar-${phase}.output" \
       || (( $(stat -c '%s' "${test_tmp}/host-tar-${phase}.output") > 4096 )) \
       || find "${phase_root}" -maxdepth 1 -type d \
-        -name '.virtdev-transfer.*' -print -quit | grep -q .; then
+        -name '.virtdev-transfer.*' -print -quit | grep . >/dev/null; then
     printf 'host tar %s diagnostics escaped their bound (status %d)\n' \
       "${phase}" "${status}" >&2
     cat "${test_tmp}/host-tar-${phase}.output" >&2
@@ -1172,7 +673,7 @@ if (( status != 12 )) || [[ -e "${tar_timeout_destination}" ]] \
     || ! grep -Fq 'path validation exceeded the transfer deadline' \
       "${test_tmp}/host-tar-timeout.output" \
     || find "${tar_timeout_root}" -maxdepth 1 -type d \
-      -name '.virtdev-transfer.*' -print -quit | grep -q .; then
+      -name '.virtdev-transfer.*' -print -quit | grep . >/dev/null; then
   printf 'host tar escaped the absolute transfer deadline (status %d)\n' \
     "${status}" >&2
   cat "${test_tmp}/host-tar-timeout.output" >&2
@@ -1180,7 +681,7 @@ if (( status != 12 )) || [[ -e "${tar_timeout_destination}" ]] \
 fi
 
 if find "${test_tmp}" -type d -name '.virtdev-transfer.*' \
-    -print -quit | grep -q .; then
+    -print -quit | grep . >/dev/null; then
   printf 'failed bounded downloads stranded private stages\n' >&2
   exit 1
 fi
