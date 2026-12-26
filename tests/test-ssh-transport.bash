@@ -245,6 +245,14 @@ fi
   (( status == 75 ))
   timeout 10 "${live_argv[@]}" "$(id -un)@127.0.0.1" true
 )
+(
+  import lock
+  lock_machine alpha
+  status=0
+  "${_VIRTDEV_CONNECT}" 2>"${test_tmp}/busy" || status=$?
+  (( status == 75 ))
+  grep -Fq 'virtdev-alpha' "${test_tmp}/busy"
+)
 printf 'ok - concurrent SSH connections retain the lifecycle lock\n'
 
 poll_input="${test_tmp}/poll-input"
