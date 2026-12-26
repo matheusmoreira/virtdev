@@ -197,8 +197,45 @@ class Store(unittest.TestCase):
             self.call(operation, "demo", failure="legacy")
         self.call("clone", "copy", "demo", failure="legacy")
         self.assertEqual(marker.read_text(), "recovery")
+        (self.home / "move.transaction.tmp.99").touch()
+        self.call("admit", "another", failure="move.transaction.tmp.99")
+        (self.home / "move.transaction.tmp.99").unlink()
         (self.home / "move.transaction").touch()
         self.call("admit", "another", failure="move.transaction")
+
+    def test_protect_unrecognized_data(self):
+        date = self.capture()
+        original = self.vm / "ssh-host/recovery"
+        original.write_bytes(b"keep")
+        for operation in [("destroy", "demo"), ("restore", "demo", date, "replace"),
+                          ("nuke-check", "all")]:
+            self.call(*operation, failure="Preserve")
+            self.assertEqual(original.read_bytes(), b"keep")
+        original.unlink()
+        (self.archive / date / "nvram").unlink()
+        (self.archive / date / "nvram").mkdir()
+        self.call("delete", "demo", date, failure="private regular")
+        self.call("nuke-check", "all", failure="private regular")
+
+    def test_identity_and_disk_size(self):
+        import hashlib
+        date = self.capture()
+        point = self.archive / date / "point.json"
+        record = json.loads(point.read_text())
+        record["sizes"]["home.qcow2"] += 512
+        point.write_text(json.dumps(record))
+        self.call("restore", "demo", date, "replace", failure="Wrong virtual size")
+        record["sizes"]["home.qcow2"] -= 512
+        alias = "ssh-host/known_hosts"
+        wrong = b"virtdev-other " + self.key
+        (self.archive / date / alias).write_bytes(wrong)
+        record["sha256"][alias] = hashlib.sha256(wrong).hexdigest()
+        point.write_text(json.dumps(record))
+        self.call("restore", "demo", date, "replace", failure="identity mismatch")
+        self.call("start", "demo")
+        (self.vm / alias).write_bytes(wrong)
+        result = subprocess.run([STORE, self.home, "start", "demo"], capture_output=True)
+        self.assertEqual(result.returncode, 103, result.stderr)
 
     def test_external_or_shared_data(self):
         self.disk.rename(self.vm.parent / "original")

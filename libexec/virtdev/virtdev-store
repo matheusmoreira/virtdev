@@ -84,8 +84,10 @@ def check_date(date):
 
 def check_store(home, *, initialize=False, archive=True):
     directory(home)
-    for old in ("move.transaction", "maintenance", "installation", "system"):
-        require(not obj(home / old), f"Legacy state at {home / old}. Preserve it with the previous tools.")
+    for old in home.iterdir():
+        if old.name in {"maintenance", "installation", "system", "move.transaction"} or \
+                old.name.startswith("move.transaction.tmp."):
+            raise ValueError(f"Legacy state at {old}. Preserve it with the previous tools.")
     projects, archives = home / "projects", home / "archives"
     marker = home / ".virtdev-store"
     if initialize and not obj(marker):
@@ -144,7 +146,11 @@ def vm(folder, name, *, check=True):
     directory(folder)
     require(small(folder / "guest-contract") == CONTRACT, f"Incompatible guest: {folder}")
     require(regular(folder / "nvram").st_size > 0, f"Empty NVRAM: {folder}")
-    key_state(folder, name)
+    try:
+        key_state(folder, name)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        print(f"Invalid SSH server identity for {name}: {error}", file=sys.stderr)
+        raise SystemExit(103) from error
     sizes = {}
     for disk in DISKS:
         sizes[disk] = disk_size(folder / disk, check=check)
@@ -268,13 +274,27 @@ def staging(target, *, replace=False):
     commit(target, replace=replace)
 
 
-def check_project(target):
+def check_layout(folder, *, archive=False, discard=False):
+    # Allow replacement of a damaged VM, but never sweep up an unexpected
+    # directory under a familiar name, including inside ssh-host.
+    allowed = {*DISKS, "nvram", "guest-contract", "ssh-host"}
+    allowed.update({"point.json"} if archive else RUNTIME)
+    for path in directory(folder).iterdir():
+        require(path.name in allowed, f"Unknown or legacy state. Preserve {path}.")
+        if path.name == "ssh-host":
+            if not discard:
+                continue  # vm() validates the complete identity and reports exit 103.
+            for key in directory(path).iterdir():
+                require(key.name in KEYS, f"Unknown identity file. Preserve {key}.")
+                regular(key)
+        elif path.name not in RUNTIME or not stat.S_ISSOCK(path.lstat().st_mode):
+            regular(path)
+
+
+def check_project(target, *, discard=False):
     pending(target)
     if obj(target):
-        directory(target)
-        for path in target.iterdir():
-            require(path.name in {*DISKS, "nvram", "guest-contract", "ssh-host"} or
-                    path.name in RUNTIME, f"Unknown or legacy project state. Preserve {path}.")
+        check_layout(target, discard=discard)
 
 
 def clone(src, target):
@@ -428,7 +448,7 @@ def materialize(history, date, target, *, flatten=False, replace=False):
     pending(target)
     exists = obj(target) is not None
     if not flatten:
-        check_project(target)
+        check_project(target, discard=True)
         require(not exists or replace, f"VM already exists: {target}. Use --replace to discard it.")
     point = chain(history, date)[0]
     if flatten and not point["parent"]:
@@ -455,6 +475,7 @@ def delete_point(history, date):
         check_edges(history, point, contents=False)
     children = [d for d, point in records.items() if point["parent"] == date]
     require(not children, "Required by: " + ", ".join(children))
+    check_layout(history / date, archive=True, discard=True)
     commit(history / date, delete=True)
 
 
@@ -487,7 +508,7 @@ def main(home, action, name, *args):
         check_project(target)
         vm(target, name, check=False)
     elif action == "destroy":
-        check_project(target)
+        check_project(target, discard=True)
         inventory(history)
         commit(target, delete=True)
     elif action == "nuke-check":
@@ -496,12 +517,13 @@ def main(home, action, name, *args):
         for path in (home / "projects").iterdir():
             check_name(path.name)
             require(not any(obj(entry) for entry in artifacts(path)), f"Pending VM change at {path}")
-            check_project(path)
+            check_project(path, discard=True)
         for path in (home / "archives").iterdir():
             if path.name == ".id":
                 continue
             check_name(path.name)
-            inventory(path, recover=False)
+            for date in inventory(path, recover=False):
+                check_layout(path / date, archive=True, discard=True)
     elif action == "path":
         print(directory(history))
     elif action == "list":
