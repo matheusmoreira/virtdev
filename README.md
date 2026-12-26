@@ -20,6 +20,9 @@ should survive your last logout.
 Build from source with `base-devel`, Rust and scdoc. Cargo builds offline
 against the sibling liblinux checkout. Use the revision pinned by
 `packaging/arch/PKGBUILD`. Build and verify as your regular user.
+For `make check`, install ShellCheck, rsync and bubblewrap. Run the suite
+in a systemd user session with unified cgroup v2 and unprivileged user
+namespaces enabled. The suite uses private VM locks and temporary user units.
 
 ```bash
 make

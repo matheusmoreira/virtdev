@@ -8,6 +8,7 @@ pkgbase = virtdev-git
 	checkdepends = shellcheck
 	checkdepends = python
 	checkdepends = rsync
+	checkdepends = bubblewrap
 	makedepends = git
 	makedepends = rust
 	makedepends = scdoc

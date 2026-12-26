@@ -2,6 +2,15 @@
 
 set -euo pipefail
 
+# Names are global to a login, even with a private store lock directory.
+# Give fixtures their own unit locks while retaining the test manager.
+if [[ "${1:-}" != --private-runtime ]]; then
+  runtime="/run/user/${EUID}"
+  exec bwrap --dev-bind / / --tmpfs /run/user --perms 0700 --dir "${runtime}" \
+    --bind-try "${runtime}/bus" "${runtime}/bus" \
+    --bind-try "${runtime}/systemd" "${runtime}/systemd" bash "$0" --private-runtime
+fi
+
 test_directory="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 test_lock_directory=""
 test_list_file=""
