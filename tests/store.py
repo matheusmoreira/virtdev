@@ -207,6 +207,9 @@ class Store(unittest.TestCase):
         self.assertNotEqual((other / "ssh-host/host_key.pub").read_bytes(), self.key)
         for file in ["system.qcow2", "home.qcow2", "nvram"]:
             self.assertFalse((other / file).samefile(self.vm / file))
+        for disk in ["system.qcow2", "home.qcow2"]:
+            info = json.loads(run("qemu-img", "info", "--output=json", other / disk))
+            self.assertEqual(info["virtual-size"], 8 * 1024**2)
         read(other / "system.qcow2", 33)
         read(other / "home.qcow2", 65)
         self.assertEqual((other / "nvram").read_bytes(), b"variables")
