@@ -287,9 +287,11 @@ lifecycle_wait_terminal_until() {
 
 lifecycle_stop_and_confirm() {
   local -r unit="${1:-}" deadline_seconds="${2:-}"
+  # ExecStop and process termination can each take a full stop timeout.
+  # virtdev-stop allows another two seconds to observe terminal state.
   if [[ -z "${unit}" ]] \
       || { [[ "${deadline_seconds}" != 0 ]] \
-        && ! integer_is_bounded_positive "${deadline_seconds}" 86400; }; then
+        && ! integer_is_bounded_positive "${deadline_seconds}" "$(( 2 * 86400 + 2 ))"; }; then
     return "${lifecycle_stop_invalid}"
   fi
   local deadline=$(( BASH_MONOSECONDS + deadline_seconds ))
