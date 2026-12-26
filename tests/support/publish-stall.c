@@ -47,6 +47,14 @@ int renameat2(int old_directory, const char *old_path, int new_directory,
 	if (!mode || !is_publisher())
 		return (int)syscall(SYS_renameat2, old_directory, old_path,
 				    new_directory, new_path, flags);
+	if (!strcmp(mode, "compete")) {
+		/* A host save completes just before the atomic absence check. */
+		int fd = openat(new_directory, new_path,
+				O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+		if (fd < 0 || write(fd, "local", 5) != 5 || close(fd))
+			return -1;
+	}
 	if (!strcmp(mode, "before")) {
 		if (mark_ready())
 			return -1;

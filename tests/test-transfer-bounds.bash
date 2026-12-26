@@ -282,31 +282,26 @@ pre_sync_fault="${test_tmp}/publish-pre-sync-fail.so"
 cc -std=c99 -shared -fPIC -Wall -Wextra -Wpedantic -Werror \
   -o "${pre_sync_fault}" \
   "${repository}/tests/support/publish-pre-sync-fail.c"
-for publication_kind in absent existing; do
-  pre_sync_destination="${test_tmp}/pre-sync-${publication_kind}"
-  if [[ "${publication_kind}" == existing ]]; then
-    printf 'unchanged\n' > "${pre_sync_destination}"
-  fi
-  status=0
-  run_transfer "${test_tmp}/file.tar" file \
-    "${pre_sync_destination}" LD_PRELOAD="${pre_sync_fault}" \
-    >"${test_tmp}/pre-sync-${publication_kind}.output" 2>&1 || status=$?
-  if (( status != 15 )) \
-      || [[ "${publication_kind}" == absent && -e "${pre_sync_destination}" ]] \
-      || [[ "${publication_kind}" == existing \
-        && "$(< "${pre_sync_destination}")" != unchanged ]] \
-      || find "${test_tmp}" -maxdepth 2 -type d \
-        -name '.virtdev-transfer.*' -print -quit | grep . >/dev/null; then
-    printf 'known-unpublished %s failure was misclassified (status %d)\n' \
-      "${publication_kind}" "${status}" >&2
-    cat "${test_tmp}/pre-sync-${publication_kind}.output" >&2
-    exit 1
-  fi
-done
-
 publish_stall="${test_tmp}/publish-stall.so"
 cc -std=c99 -shared -fPIC -Wall -Wextra -Wpedantic -Werror \
   -o "${publish_stall}" "${repository}/tests/support/publish-stall.c"
+for publication_kind in absent competing; do
+  target="${test_tmp}/pre-sync-${publication_kind}"
+  fault="${pre_sync_fault}"
+  if [[ "${publication_kind}" == competing ]]; then fault="${publish_stall}"; fi
+  status=0
+  run_transfer "${test_tmp}/file.tar" file "${target}" \
+    env LD_PRELOAD="${fault}" PUBLISH_STALL_MODE=compete \
+    >"${test_tmp}/pre-sync-${publication_kind}.output" 2>&1 || status=$?
+  (( status == 15 ))
+  if [[ "${publication_kind}" == competing ]]; then
+    [[ "$(< "${target}")" == local ]]
+  else
+    [[ ! -e "${target}" ]]
+  fi
+  [[ -z "$(find "${test_tmp}" -maxdepth 2 -type d -name '.virtdev-transfer.*' -print -quit)" ]]
+done
+
 for stall_mode in before after; do
   stall_root="${test_tmp}/publish-stall-${stall_mode}"
   stall_destination="${stall_root}/destination"
