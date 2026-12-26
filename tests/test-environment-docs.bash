@@ -26,7 +26,7 @@ done <<< "${public_variables}"
 
 lock_row="$(grep -F '| `VIRTDEV_LOCK_DIRECTORY`' \
   "${repository}/${document}")"
-for contract in XDG_RUNTIME_DIR XDG_STATE_HOME 'per-user VM name lock is fixed'; do
+for contract in XDG_RUNTIME_DIR XDG_STATE_HOME 'Cache and VM name locks have fixed per-user locations'; do
   if [[ "${lock_row}" != *"${contract}"* ]]; then
     printf '%s does not document VIRTDEV_LOCK_DIRECTORY %s\n' \
       "${document}" "${contract}" >&2
