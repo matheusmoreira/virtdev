@@ -88,7 +88,10 @@ chmod 600 "${ssh_key}"
   # shellcheck disable=SC1090
   source "${repository}/lib/virtdev/import"
   import ssh
-  ssh_host_identity_ensure probe
+  # shellcheck disable=SC1090
+  source "${repository}/tests/support/store.bash"
+  fixture_identity probe
+  fixture_endpoint probe
 )
 
 run_transfer() {

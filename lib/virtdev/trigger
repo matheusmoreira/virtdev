@@ -151,6 +151,8 @@ _trigger_wait_signal() {
   fi
 }
 
+trigger_system_pre_done=0
+
 trigger_fire() {
   local -r __trigger_fire_event="${1}"
   local -r __trigger_fire_system_var="${2:-}"
@@ -174,6 +176,9 @@ trigger_fire() {
         && -x "${__trigger_fire_system_trigger}" ]]; then
     trigger_run "${__trigger_fire_event}" \
       "${__trigger_fire_system_trigger}" __trigger_fire_system_output
+    if [[ "${__trigger_fire_event}" == pre-ssh ]]; then
+      trigger_system_pre_done=1
+    fi
   fi
 
   if [[ -f "${__trigger_fire_project_trigger}" \

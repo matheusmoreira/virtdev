@@ -18,7 +18,7 @@ mkdir -p "${config_root}/virtdev/zones"
 printf 'base none\nport 54321 tcp\nport 5353 udp\n' > "${config_root}/virtdev/zones/probe"
 # shellcheck disable=SC1090
 source "${repository}/lib/virtdev/import"
-import lifecycle
+import lifecycle machine
 # shellcheck disable=SC2329  # EXIT trap
 cleanup() {
   if lifecycle_stop_and_clean "${unit}" "${runtime}" 5; then
@@ -31,6 +31,7 @@ cleanup() {
 trap cleanup EXIT
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 systemd-run --quiet --user --unit="${unit}" \
+  --description="$(machine_owner "${project}") 11111111111111111111111111111111" \
   --expand-environment=no --setenv="XDG_CONFIG_HOME=${config_root}" \
   --property=MemoryMax=64M --property=MemorySwapMax=0 --property=TimeoutStopSec=5 \
   -- "${repository}/libexec/virtdev/virtdev-netexec" --runtime-dir "${runtime}" \
@@ -61,6 +62,7 @@ for _ in {1..100}; do
 done
 [[ "$(systemctl --user is-active "${unit}")" == active ]]
 [[ "$("${repository}/bin/virtdev-status" "${project}")" == running-offline ]]
+if "${repository}/bin/virtdev-port" "${project}" 2>/dev/null; then exit 1; fi
 [[ "$("${repository}/bin/virtdev-pid" "${project}")" == "${qemu_pid}" ]]
 qmp_query_running_once "${runtime}/qmp.sock" 2
 lifecycle_stop_and_clean "${unit}" "${runtime}" 5

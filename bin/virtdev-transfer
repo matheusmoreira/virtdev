@@ -248,7 +248,6 @@ if (( dest_is_remote )); then
   upload_stderr="${upload_diagnostic_directory}/rsync.stderr"
   upload_stderr_fifo="${upload_diagnostic_directory}/rsync.stderr.fifo"
   ssh_command=""
-  rsync_wrapper=""
 
   # shellcheck disable=SC2329  # invoked by the EXIT trap
   cleanup_upload() {
@@ -256,14 +255,13 @@ if (( dest_is_remote )); then
 
     trap - EXIT
     set +e
-    [[ -z "${rsync_wrapper}" ]] || rm -f -- "${rsync_wrapper}"
     rm -f -- "${upload_stderr_fifo}" "${upload_stderr}"
     rmdir -- "${upload_diagnostic_directory}" 2>/dev/null || true
     exit "${cleanup_status}"
   }
   trap cleanup_upload EXIT
 
-  ssh_rsync_command ssh_command rsync_wrapper "${project}" \
+  ssh_rsync_command ssh_command "${project}" \
     "${VIRTDEV_SSH_KEY}" "${port}"
   remaining=''
   transfer_remaining remaining
@@ -271,7 +269,7 @@ if (( dest_is_remote )); then
   bounded_stderr_run "${upload_stderr}" "${upload_stderr_fifo}" \
       "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" \
       timeout --signal=TERM --kill-after="${VIRTDEV_TRANSFER_KILL_AFTER}" \
-        "${remaining}" rsync -a --quiet -e "${ssh_command}" -- \
+        "${remaining}" rsync -a --checksum --quiet -e "${ssh_command}" -- \
         "${src}" "${remote}:${dest#:}" >/dev/null || upload_status=$?
 
   diagnostic_status=0

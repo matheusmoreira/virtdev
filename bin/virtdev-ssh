@@ -142,6 +142,7 @@ project_require "${project}"
 
 port=""
 port_require_live port "${project}"
+instance="$(machine_invocation "${project}")" || error 4 <<<"Service changed: ${project}"
 
 ssh_key_validate "${VIRTDEV_SSH_KEY}"
 ssh_host_identity_require "${project}"
@@ -181,6 +182,12 @@ cleanup() {
   if (( pre_ssh_fired )); then
     export VIRTDEV_SSH_EXIT="${rc}"
     trigger_fire post-ssh || true
+  elif (( trigger_system_pre_done )); then
+    export VIRTDEV_SSH_EXIT="${rc}"
+    local hook="${XDG_CONFIG_HOME}/virtdev/triggers/post-ssh" ignored=""
+    if [[ -f "${hook}" && -x "${hook}" ]]; then
+      trigger_run post-ssh "${hook}" ignored || true
+    fi
   fi
 
   trap - INT TERM HUP
@@ -222,6 +229,10 @@ if (( ${#remote_command[@]} )); then
   remote_command_encoded=''
   ssh_remote_command_encode remote_command_encoded "${remote_command[@]}"
   ssh_argv+=("${remote_command_encoded}")
+fi
+if [[ "$(machine_invocation "${project}")" != "${instance}" ]] \
+    || ! port_live "${project}" "${port}" >/dev/null; then
+  error 4 <<<"VM or SSH endpoint changed while preparing the session: ${project}"
 fi
 "${ssh_argv[@]}" || ssh_exit=$?
 

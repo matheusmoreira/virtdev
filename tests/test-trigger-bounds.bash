@@ -882,7 +882,10 @@ chmod 600 "${VIRTDEV_SSH_KEY}"
   # shellcheck disable=SC1090
   source "${repository}/lib/virtdev/import"
   import ssh
-  ssh_host_identity_ensure probe
+  # shellcheck disable=SC1090
+  source "${repository}/tests/support/store.bash"
+  fixture_identity probe
+  fixture_endpoint probe
 )
 
 started_at=${BASH_MONOSECONDS}

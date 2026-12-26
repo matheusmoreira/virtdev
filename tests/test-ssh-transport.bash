@@ -33,9 +33,11 @@ certificate_authority="${test_tmp}/certificate-authority"
 # shellcheck disable=SC1090
 source "${repository}/lib/virtdev/import"
 import ssh
-ssh_host_identity_ensure alpha
-ssh_host_identity_ensure beta
-ssh_host_identity_ensure -alpha
+# shellcheck disable=SC1090
+source "${repository}/tests/support/store.bash"
+fixture_identity alpha
+fixture_identity beta
+fixture_identity -alpha
 
 assert_argv() {
   local -n actual_ref="${1}" expected_ref="${2}"
@@ -245,7 +247,7 @@ if (( status != 0 )) || [[ "${poll_input_record}" != preserved ]]; then
   exit 1
 fi
 
-printf '%s\n' "${live_port}" > "${VIRTDEV_HOME}/projects/alpha/port"
+fixture_endpoint alpha "${live_port}"
 live_config_home="${test_tmp}/live-config"
 mkdir -p "${live_config_home}"
 remote_marker="${test_tmp}/remote-command-executed"
@@ -387,19 +389,19 @@ mkdir "${fixture_bin}"
 ln -s "${repository}/tests/fixtures/ssh-argv" "${fixture_bin}/ssh"
 export SSH_ARGV_FILE="${test_tmp}/rsync.argv"
 ssh_command=''
-rsync_wrapper=''
-ssh_rsync_command ssh_command rsync_wrapper alpha \
+ssh_rsync_command ssh_command alpha \
   "${VIRTDEV_SSH_KEY}" 2222
-PATH="${fixture_bin}:${PATH}" "${ssh_command}" \
+[[ "${ssh_command}" == "\"${repository}/libexec/virtdev/virtdev-rsync-ssh\"" ]]
+PATH="${fixture_bin}:${PATH}" "${repository}/libexec/virtdev/virtdev-rsync-ssh" \
   dev@127.0.0.1 rsync --server 'path with spaces'
 mapfile -d '' -t wrapper_argv < "${SSH_ARGV_FILE}"
 declare -a expected_wrapper=(
   "${expected_batch[@]:1}" dev@127.0.0.1 rsync --server 'path with spaces'
 )
 assert_argv wrapper_argv expected_wrapper
-rm -f -- "${rsync_wrapper}"
+[[ -x "${repository}/libexec/virtdev/virtdev-rsync-ssh" ]]
 
-printf '2222\n' > "${VIRTDEV_HOME}/projects/alpha/port"
+fixture_endpoint alpha
 export SYSTEMCTL_ACTIVE_STATE=active
 export SSH_ARGV_FILE="${test_tmp}/cli.argv"
 export SSH_ARGV_STATUS=42
@@ -454,7 +456,7 @@ expected_cli+=(
 )
 assert_argv cli_argv expected_cli
 
-printf '2222\n' > "${VIRTDEV_HOME}/projects/-alpha/port"
+fixture_endpoint -alpha
 SSH_ARGV_FILE="${test_tmp}/leading-cli.argv"
 status=0
 PATH="${fixture_bin}:${repository}/tests/fixtures:${PATH}" \
@@ -519,3 +521,22 @@ PATH="${fixture_bin}:${repository}/tests/fixtures:${PATH}" \
 printf 'ok - SSH policy argv is shared, strict, and project-bound\n'
 printf 'ok - loopback port reuse selects distinct project host identities\n'
 printf 'ok - client options and arbitrary remote argv stay on their sides\n'
+
+# If the second pre-hook aborts, release only resources already acquired.
+hooks="${config_home}/virtdev/triggers"
+local_hooks="${config_home}/virtdev/projects/alpha/triggers"
+mkdir -p "${hooks}" "${local_hooks}"
+printf '#!/bin/sh\nexit 0\n' > "${hooks}/pre-ssh"
+printf '#!/bin/sh\nexit 9\n' > "${local_hooks}/pre-ssh"
+# shellcheck disable=SC2016
+printf '%s\n' '#!/bin/sh' 'echo "$VIRTDEV_SSH_EXIT" > "$POST_MARKER"' > "${hooks}/post-ssh"
+printf '#!/bin/sh\nexit 99\n' > "${local_hooks}/post-ssh"
+chmod 700 "${hooks}"/* "${local_hooks}"/*
+rm -f -- "${SSH_ARGV_FILE}"
+status=0
+PATH="${fixture_bin}:${repository}/tests/fixtures:${PATH}" \
+  XDG_CONFIG_HOME="${config_home}" POST_MARKER="${test_tmp}/post" \
+  "${repository}/bin/virtdev-ssh" alpha --client-option=-oExitOnForwardFailure=yes \
+  >/dev/null 2>"${test_tmp}/hook-failure" || status=$?
+[[ "${status}" == 80 && ! -e "${SSH_ARGV_FILE}" && "$(< "${test_tmp}/post")" == 80 ]]
+printf 'ok - failed project setup releases the global SSH hook and preserves status\n'

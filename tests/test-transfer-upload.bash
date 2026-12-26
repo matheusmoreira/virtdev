@@ -23,7 +23,10 @@ chmod 600 "${ssh_key}"
   # shellcheck disable=SC1090
   source "${repository}/lib/virtdev/import"
   import ssh
-  ssh_host_identity_ensure probe
+  # shellcheck disable=SC1090
+  source "${repository}/tests/support/store.bash"
+  fixture_identity probe
+  fixture_endpoint probe
 )
 
 run_upload() {
@@ -48,15 +51,16 @@ argv_file="${test_tmp}/rsync.argv"
 run_upload RSYNC_ARGV_FILE="${argv_file}" \
   > "${test_tmp}/success.output" 2>&1
 mapfile -d '' -t rsync_argv < "${argv_file}"
-if (( ${#rsync_argv[@]} != 7 )) \
+if (( ${#rsync_argv[@]} != 8 )) \
     || [[ "${rsync_argv[0]}" != -a \
-      || "${rsync_argv[1]}" != --quiet \
-      || "${rsync_argv[2]}" != -e \
-      || "${rsync_argv[4]}" != -- \
-      || "${rsync_argv[5]}" != "${test_tmp}/source with spaces" \
-      || "${rsync_argv[6]}" != 'dev@127.0.0.1:remote path' \
-      || -e "${rsync_argv[3]}" ]]; then
-  printf 'supervised upload changed rsync argv or leaked its SSH wrapper\n' >&2
+      || "${rsync_argv[1]}" != --checksum \
+      || "${rsync_argv[2]}" != --quiet \
+      || "${rsync_argv[3]}" != -e \
+      || "${rsync_argv[5]}" != -- \
+      || "${rsync_argv[6]}" != "${test_tmp}/source with spaces" \
+      || "${rsync_argv[7]}" != 'dev@127.0.0.1:remote path' \
+      || "${rsync_argv[4]}" != "\"${repository}/libexec/virtdev/virtdev-rsync-ssh\"" ]]; then
+  printf 'supervised upload changed rsync argv or skipped its installed adapter\n' >&2
   exit 1
 fi
 
@@ -93,9 +97,8 @@ status=0
 run_upload VIRTDEV_TRANSFER_TIMEOUT=1 RSYNC_DELAY=5 RSYNC_IGNORE_TERM=1 \
   RSYNC_PID_FILE="${pid_file}" > "${test_tmp}/timeout.output" 2>&1 \
   || status=$?
-if (( status != 12 )) \
-    || { [[ -s "${pid_file}" ]] \
-      && kill -0 "$(< "${pid_file}")" 2>/dev/null; }; then
+if (( status != 12 )) || [[ ! -s "${pid_file}" ]] \
+    || kill -0 "$(< "${pid_file}")" 2>/dev/null; then
   printf 'upload deadline did not terminate rsync (status %d)\n' \
     "${status}" >&2
   cat "${test_tmp}/timeout.output" >&2
@@ -103,3 +106,21 @@ if (( status != 12 )) \
 fi
 
 printf 'ok - uploads preserve argv and bound time and diagnostics\n'
+
+# Exercise the actual rsync receiver and installed SSH adapter. The second
+# upload has the same size and mtime as the first.
+mkdir -p "${test_tmp}/config/virtdev/triggers" "${test_tmp}/receiver"
+printf '#!/bin/sh\nexit 1\n' > "${test_tmp}/config/virtdev/triggers/pre-ssh"
+chmod 700 "${test_tmp}/config/virtdev/triggers/pre-ssh"
+install -m 0755 "${repository}/tests/fixtures/ssh-command" "${fixture_bin}/ssh"
+rm "${fixture_bin}/rsync"
+(
+  cd "${test_tmp}/receiver"
+  run_upload
+  cmp -- "${test_tmp}/source with spaces" 'remote path'
+  printf 'changed\n' > "${test_tmp}/source with spaces"
+  touch -r 'remote path' "${test_tmp}/source with spaces"
+  run_upload
+  cmp -- "${test_tmp}/source with spaces" 'remote path'
+)
+printf 'ok - rsync refreshes same-size, same-time files without interactive hooks\n'

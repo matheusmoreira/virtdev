@@ -36,13 +36,14 @@ compiled_helpers := libexec/virtdev/virtdev-copy-tree \
 network_helper := libexec/virtdev/virtdev-net
 inspection_helper := libexec/virtdev/virtdev-inspect-packets
 private_scripts := libexec/virtdev/virtdev-netexec libexec/virtdev/virtdev-stop-acpi \
+	libexec/virtdev/virtdev-rsync-ssh \
 	libexec/virtdev/virtdev-vfio libexec/virtdev/virtdev-store
 libraries := $(wildcard lib/virtdev/*)
 iso_scripts := iso/profiledef.sh \
 	iso/airootfs/root/virtdev/install.sh \
 	iso/airootfs/root/virtdev/timezone \
 	iso/airootfs/root/virtdev/virtdev-ssh-hostkeys
-test_scripts := $(wildcard tests/run tests/test-*.bash tests/fixtures/*)
+test_scripts := $(wildcard tests/run tests/test-*.bash tests/fixtures/* tests/support/*.bash)
 shell_sources := $(scripts) $(filter-out libexec/virtdev/virtdev-vfio libexec/virtdev/virtdev-store,$(private_scripts)) $(libraries) $(iso_scripts) $(test_scripts)
 manpages := $(patsubst %.scd,%,$(wildcard man/*.scd))
 

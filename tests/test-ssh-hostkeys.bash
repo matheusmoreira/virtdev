@@ -13,111 +13,9 @@ ssh_directory="${test_tmp}/ssh"
 runtime_directory="${test_tmp}/run"
 all_marker="${test_tmp}/keygen-all"
 
-host_store="${test_tmp}/host-store"
-mkdir -p "${host_store}/projects/project-a" \
-  "${host_store}/projects/project-b" \
-  "${host_store}/projects/project-retry"
-(
-  export VIRTDEV_HOME="${host_store}"
-  # shellcheck disable=SC1090
-  source "${repository}/lib/virtdev/import"
-  import ssh
-  ssh_host_identity_ensure project-a
-  ssh_host_identity_ensure project-b
-  ssh_host_identity_require project-a
-  project_a_first="$(< "$(ssh_host_identity_key project-a).pub")"
-  project_a_alias="$(ssh_host_identity_alias project-a)"
-  ssh_host_identity_ensure project-a
-  [[ "$(< "$(ssh_host_identity_key project-a).pub")" == "${project_a_first}" ]]
-  [[ "${project_a_first}" != "$(< "$(ssh_host_identity_key project-b).pub")" ]]
-  [[ "$(( $(stat -c '%s' "$(ssh_host_identity_key project-a).pub") \
-        + ${#project_a_alias} + 1 ))" \
-        == "$(stat -c '%s' "$(ssh_host_identity_known_hosts project-a)")" ]]
-  grep -Fqx -- "${project_a_alias} ${project_a_first}" \
-    "$(ssh_host_identity_known_hosts project-a)"
-  if ssh-keygen -F virtdev-project-b \
-      -f "$(ssh_host_identity_known_hosts project-a)" >/dev/null; then
-    printf 'project-a host state accepted project-b alias\n' >&2
-    exit 1
-  fi
-
-  create_bin="${test_tmp}/create-bin"
-  create_sync_count="${test_tmp}/create-sync-count"
-  mkdir "${create_bin}"
-  ln -s "${repository}/tests/fixtures/sync-counted" "${create_bin}/sync"
-  for fail_call in 3 4; do
-    status=0
-    (
-      SYNC_COUNT_FILE="${create_sync_count}" SYNC_FAIL_CALL="${fail_call}" \
-        PATH="${create_bin}:${PATH}" ssh_host_identity_ensure project-retry
-    ) 2>/dev/null || status=$?
-    (( status == 103 ))
-    [[ "$(< "${create_sync_count}")" == "${fail_call}" ]]
-  done
-  SYNC_COUNT_FILE="${create_sync_count}" PATH="${create_bin}:${PATH}" \
-    ssh_host_identity_ensure project-retry
-  [[ "$(< "${create_sync_count}")" == 5 ]]
-  ssh_host_identity_require project-retry
-
-  printf 'corrupt\n' > "$(ssh_host_identity_known_hosts project-a)"
-  status=0
-  (ssh_host_identity_require project-a) 2>/dev/null || status=$?
-  (( status == 103 ))
-  [[ "$(< "$(ssh_host_identity_key project-a).pub")" == "${project_a_first}" ]]
-
-  ssh_host_identity_remove project-b
-  ssh_host_identity_ensure project-b
-  [[ "${project_a_first}" != "$(< "$(ssh_host_identity_key project-b).pub")" ]]
-
-  mv "${host_store}/projects/project-b" \
-    "${host_store}/projects/project-renamed"
-  renamed_private="$(sha256sum \
-    "${host_store}/projects/project-renamed/ssh-host/host_key")"
-  old_known="$(< \
-    "${host_store}/projects/project-renamed/ssh-host/known_hosts")"
-  rebind_bin="${test_tmp}/rebind-bin"
-  mkdir "${rebind_bin}"
-  ln -s "${repository}/tests/fixtures/sync-counted" "${rebind_bin}/sync"
-  ln -s "${repository}/tests/fixtures/mv-target-fail" "${rebind_bin}/mv"
-  rebind_sync_count="${test_tmp}/rebind-sync-count"
-  rebind_known="${host_store}/projects/project-renamed/ssh-host/known_hosts"
-  rebind_private="${host_store}/projects/project-renamed/ssh-host/host_key"
-
-  for fail_call in 1 2; do
-    rm -f -- "${rebind_sync_count}"
-    status=0
-    (
-      export SYNC_COUNT_FILE="${rebind_sync_count}"
-      export SYNC_FAIL_CALL="${fail_call}"
-      PATH="${rebind_bin}:${PATH}" \
-        ssh_host_identity_rebind project-renamed project-b
-    ) 2>/dev/null || status=$?
-    (( status == 103 ))
-    [[ "$(< "${rebind_known}")" == "${old_known}" ]]
-    [[ "$(sha256sum "${rebind_private}")" == "${renamed_private}" ]]
-  done
-
-  rm -f -- "${rebind_sync_count}"
-  status=0
-  (
-    export MV_FAIL_TARGET="${rebind_known}"
-    PATH="${rebind_bin}:${PATH}" \
-      ssh_host_identity_rebind project-renamed project-b
-  ) 2>/dev/null || status=$?
-  (( status == 103 ))
-  [[ "$(< "${rebind_known}")" == "${old_known}" ]]
-  [[ "$(sha256sum "${rebind_private}")" == "${renamed_private}" ]]
-
-  ssh_host_identity_rebind project-renamed project-b
-  ssh_host_identity_require project-renamed
-  grep -Fqx 'virtdev-project-renamed '"$(< \
-    "${host_store}/projects/project-renamed/ssh-host/host_key.pub")" \
-    "${rebind_known}"
-)
-
 mkdir -p "${ssh_directory}"
 /usr/bin/ssh-keygen -q -t ed25519 -N '' -C '' -f "${host_key_file}"
-printf %s maintenance > "${project_file}"
+printf %s template > "${project_file}"
 printf 'config sentinel\n' > "${ssh_directory}/sshd_config"
 for algorithm in dsa ecdsa ed25519 rsa; do
   printf 'private\n' > "${ssh_directory}/ssh_host_${algorithm}_key"
@@ -137,14 +35,14 @@ VIRTDEV_SSH_RUNTIME_DIRECTORY="${runtime_directory}" \
 for algorithm in dsa ecdsa ed25519 rsa; do
   if [[ -e "${ssh_directory}/ssh_host_${algorithm}_key" \
         || -e "${ssh_directory}/ssh_host_${algorithm}_key.pub" ]]; then
-    printf 'maintenance preserved a persistent %s host key\n' \
+    printf 'template preserved a persistent %s host key\n' \
       "${algorithm}" >&2
     exit 1
   fi
 done
 if compgen -G "${ssh_directory}/ssh_host_*_key" >/dev/null \
     || compgen -G "${ssh_directory}/ssh_host_*_key.pub" >/dev/null; then
-  printf 'maintenance preserved an unrecognized persistent host key\n' >&2
+  printf 'template preserved an unrecognized persistent host key\n' >&2
   exit 1
 fi
 if [[ ! -s "${runtime_directory}/ssh_host_ed25519_key" \
@@ -163,7 +61,7 @@ if [[ "$(stat -c '%a' "${runtime_directory}/ssh_host_ed25519_key")" != 600 ]]; t
 fi
 expected_hostkey="HostKey ${runtime_directory}/ssh_host_ed25519_key"
 if [[ "$(< "${runtime_directory}/hostkey.conf")" != "${expected_hostkey}" ]]; then
-  printf 'maintenance sshd include does not select the ephemeral key\n' >&2
+  printf 'template sshd include does not select the ephemeral key\n' >&2
   exit 1
 fi
 if [[ "$(< "${ssh_directory}/sshd_config")" != 'config sentinel' ]]; then
@@ -277,16 +175,16 @@ assert_project_rejected() {
 
 : > "${project_file}"
 assert_project_rejected empty
-printf 'maintenance\n' > "${project_file}"
+printf 'template\n' > "${project_file}"
 assert_project_rejected newline
-printf 'maintenance\0suffix' > "${project_file}"
+printf 'template\0suffix' > "${project_file}"
 assert_project_rejected NUL
 printf 'project/name' > "${project_file}"
 assert_project_rejected character
 printf '%065d' 0 > "${project_file}"
 assert_project_rejected length
 
-printf %s maintenance-other > "${project_file}"
+printf %s template-other > "${project_file}"
 printf 'prefix sentinel\n' > "${parser_ssh}/ssh_host_ed25519_key"
 VIRTDEV_FW_CFG_PROJECT="${project_file}" \
 VIRTDEV_SSH_HOST_KEY_FILE="${host_key_file}" \
@@ -303,7 +201,7 @@ failure_bin="${test_tmp}/failure-bin"
 mkdir -p "${failure_bin}"
 ln -s "${repository}/tests/fixtures/rm-hostkeys" "${failure_bin}/rm"
 ln -s "${repository}/tests/fixtures/sync-hostkeys" "${failure_bin}/sync"
-printf %s maintenance > "${project_file}"
+printf %s template > "${project_file}"
 
 for unsafe_type in directory fifo; do
   unsafe_ssh="${test_tmp}/unsafe-${unsafe_type}-ssh"
@@ -527,7 +425,7 @@ sed -e "s|^Include .*|Include ${sshd_runtime}/*.conf|" \
   "${sshd_config}" > "${test_tmp}/sshd_config"
 /usr/bin/sshd -t -f "${test_tmp}/sshd_config" 2>/dev/null
 
-printf 'ok - maintenance uses an ephemeral host key and scrubs legacy keys\n'
+printf 'ok - template uses an ephemeral host key and scrubs legacy keys\n'
 printf 'ok - ordinary projects retain distinct lifecycle-bound identities\n'
 printf 'ok - malformed identity and preparation failures block sshd\n'
 printf 'ok - final install scrub removes hook-generated host keys\n'

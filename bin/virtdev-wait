@@ -71,8 +71,6 @@ project_require "${project}"
 port=""
 port_require port "${project}"
 
-ssh_key_validate "${VIRTDEV_SSH_KEY}"
-
 printf >&2 'Waiting for %s to bind SSH on port %d with timeout %ds...\n' \
        "${project}" "${port}" "${VIRTDEV_WAIT_TIMEOUT}"
 
@@ -93,6 +91,9 @@ Inspect with: journalctl --user -u ${unit}
 MESSAGE
     ;;
   3)
+    if [[ "${VIRTDEV_SSH_POLL_STATE}" == changed ]]; then
+      error 8 <<<"VM instance or SSH endpoint changed: ${project}"
+    fi
     error 8 <<MESSAGE
 Cannot inspect virtual machine state while waiting for SSH: ${project}
 Restore the user systemd manager, then inspect: systemctl --user status ${unit}

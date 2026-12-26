@@ -30,7 +30,10 @@ printf 'test key\n' > "${client_key}"
 chmod 600 "${client_key}"
 mkdir -p "${VIRTDEV_HOME}/projects/probe"
 printf 'ssh-host-identity=1\n' > "${VIRTDEV_HOME}/projects/probe/guest-contract"
-ssh_host_identity_ensure probe
+# shellcheck disable=SC1090
+source "${repository}/tests/support/store.bash"
+fixture_identity probe
+fixture_endpoint probe
 
 fixture_bin="${test_tmp}/bin"
 ssh_args="${test_tmp}/ssh.args"
@@ -63,76 +66,36 @@ if [[ ! -s "${ssh_args}" ]] \
 fi
 
 unit_state_file="${test_tmp}/unit.state"
-ssh_sleep="${test_tmp}/ssh.sleep"
-timeout_calls=0
-printf 'active\n' > "${unit_state_file}"
-timeout() {
-  while [[ "${1:-}" == --* ]]; do shift; done
-  shift
-  if [[ "${1:-}" == systemctl ]]; then
-    command "$@"
-    return $?
-  fi
-  (( ++timeout_calls ))
-  return 124
-}
-sleep() {
-  printf '%s\n' "${1}" > "${ssh_sleep}"
-  printf 'inactive\n' > "${unit_state_file}"
-}
+# Reuse identity preparation across attempts, and reject a changed launch
+# even if the replacement advertises the very same loopback port.
+export PROBE_COUNT="${test_tmp}/count" KEY_COUNT="${test_tmp}/key-count"
+export SYSTEMCTL_DESCRIPTION_FILE="${test_tmp}/description"
+printf '%s %032d\n' "$(machine_owner probe)" 1 > "${SYSTEMCTL_DESCRIPTION_FILE}"
+cat > "${fixture_bin}/ssh-keygen" <<'SCRIPT'
+#!/usr/bin/env bash
+echo key >> "$KEY_COUNT"
+exec /usr/bin/ssh-keygen "$@"
+SCRIPT
+chmod +x "${fixture_bin}/ssh-keygen"
+cat > "${fixture_bin}/ssh" <<'SCRIPT'
+#!/usr/bin/env bash
+echo probe >> "$PROBE_COUNT"
+[[ "$(wc -l < "$PROBE_COUNT")" -gt 1 ]] || exit 255
+sed -i 's/1$/2/' "$SYSTEMCTL_DESCRIPTION_FILE"
+SCRIPT
+sleep() { :; }
 status=0
-SYSTEMCTL_STATE_FILE="${unit_state_file}" \
-  ssh_poll_until_ready probe "${client_key}" 2222 virtdev-test 5 || status=$?
-if (( status != 2 || timeout_calls != 1 )) || [[ ! -s "${ssh_sleep}" ]]; then
-  printf 'ample-budget SSH retry did not sleep once before unit exit\n' >&2
-  exit 1
-fi
-if [[ "$(< "${ssh_sleep}")" != 2 ]]; then
-  printf 'ample-budget SSH retry did not sleep once before unit exit\n' >&2
-  exit 1
-fi
-
-rm -f -- "${ssh_sleep}"
-printf 'active\n' > "${unit_state_file}"
-timeout_calls=0
-timeout() {
-  while [[ "${1:-}" == --* ]]; do shift; done
-  shift
-  if [[ "${1:-}" == systemctl ]]; then
-    command "$@"
-    return $?
-  fi
-  (( ++timeout_calls ))
-  command sleep 1
-  return 124
-}
-status=0
-SYSTEMCTL_STATE_FILE="${unit_state_file}" \
-  ssh_poll_until_ready probe "${client_key}" 2222 virtdev-test 2 || status=$?
-if (( status != 1 && status != 2 )); then
-  printf 'failed SSH probe returned undocumented status %d\n' "${status}" >&2
-  exit 1
-fi
-if (( timeout_calls != 1 )); then
-  printf 'SSH retry path made %d probes inside its outer budget\n' \
-    "${timeout_calls}" >&2
-  exit 1
-fi
-if [[ -e "${ssh_sleep}" ]]; then
-  if [[ "$(< "${ssh_sleep}")" != 1 ]]; then
-    printf 'SSH retry sleep exceeded the remaining outer budget\n' >&2
-    exit 1
-  fi
-elif (( status != 1 )); then
-  printf 'SSH retry sleep disappeared before deadline exhaustion\n' >&2
-  exit 1
-fi
-unset -f timeout sleep
+SYSTEMCTL_ACTIVE_STATE=active \
+  ssh_poll_until_ready probe "${client_key}" 2222 virtdev-probe 6 || status=$?
+[[ "${status}" == 3 && "${VIRTDEV_SSH_POLL_STATE}" == changed ]]
+[[ "$(wc -l < "${PROBE_COUNT}")" == 2 && "$(wc -l < "${KEY_COUNT}")" == 1 ]]
+unset -f sleep
+unset SYSTEMCTL_DESCRIPTION_FILE
 
 status=0
 started=${BASH_MONOSECONDS}
 SYSTEMCTL_ACTIVE_STATE=active \
-SYSTEMCTL_IS_ACTIVE_DELAY=5 \
+SYSTEMCTL_SHOW_DELAY=5 \
   ssh_poll_until_ready probe "${client_key}" 2222 virtdev-test 1 || status=$?
 elapsed=$(( BASH_MONOSECONDS - started ))
 if (( status != 1 || elapsed > 3 )) \
