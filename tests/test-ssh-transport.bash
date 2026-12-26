@@ -270,7 +270,22 @@ if SYSTEMCTL_LAUNCH=22222222222222222222222222222222 \
   exit 1
 fi
 live_config_home="${test_tmp}/live-config"
-mkdir -p "${live_config_home}"
+# The real CLI must address the guest as dev. The local sshd accepts
+# the test runner's account, which can have a different name.
+mkdir -p "${live_config_home}/bin"
+cat > "${live_config_home}/bin/ssh" <<'LOCAL'
+#!/usr/bin/env bash
+set -eu
+args=("$@")
+for i in "${!args[@]}"; do
+  if [[ "${args[i]}" == dev@127.0.0.1 ]]; then
+    args[i]="$(id -un)@127.0.0.1"
+    exec /usr/bin/ssh "${args[@]}"
+  fi
+done
+exit 99
+LOCAL
+chmod 700 "${live_config_home}/bin/ssh"
 remote_marker="${test_tmp}/remote-command-executed"
 remote_injection="\$(touch -- '${remote_marker}')"
 declare -a boundary_arguments=(
@@ -282,7 +297,7 @@ boundary_expected="${test_tmp}/boundary-expected"
 boundary_stderr="${test_tmp}/boundary-stderr"
 printf '%s\0' "${boundary_arguments[@]}" > "${boundary_expected}"
 status=0
-PATH="${repository}/tests/fixtures:${PATH}" \
+PATH="${live_config_home}/bin:${repository}/tests/fixtures:${PATH}" \
   SYSTEMCTL_ACTIVE_STATE=active XDG_CONFIG_HOME="${live_config_home}" \
   "${repository}/bin/virtdev-ssh" alpha -- /usr/bin/bash -c \
     'printf '\''%s\0'\'' "$@"' argv0 "${boundary_arguments[@]}" \
@@ -305,7 +320,7 @@ printf 'printf '\''%%s\\0'\'' "$@"\nprintf '\''stdin-ok\\n'\''\n' \
   printf 'stdin-ok\n'
 } > "${stdin_expected}"
 status=0
-PATH="${repository}/tests/fixtures:${PATH}" \
+PATH="${live_config_home}/bin:${repository}/tests/fixtures:${PATH}" \
   SYSTEMCTL_ACTIVE_STATE=active XDG_CONFIG_HOME="${live_config_home}" \
   "${repository}/bin/virtdev-ssh" alpha -- /usr/bin/bash -s -- \
     'two words' '' < "${stdin_script}" > "${stdin_output}" \
@@ -550,8 +565,9 @@ mkdir -p "${hooks}" "${local_hooks}"
 printf '#!/bin/sh\nexit 0\n' > "${hooks}/pre-ssh"
 printf '#!/bin/sh\nexit 9\n' > "${local_hooks}/pre-ssh"
 # shellcheck disable=SC2016
-printf '%s\n' '#!/bin/sh' 'echo "$VIRTDEV_SSH_EXIT" > "$POST_MARKER"' > "${hooks}/post-ssh"
-printf '#!/bin/sh\nexit 99\n' > "${local_hooks}/post-ssh"
+printf '%s\n' '#!/bin/sh' 'echo "$VIRTDEV_SSH_EXIT" >> "$POST_MARKER"' > "${hooks}/post-ssh"
+# shellcheck disable=SC2016
+printf '%s\n' '#!/bin/sh' 'echo project >> "$POST_MARKER"' > "${local_hooks}/post-ssh"
 chmod 700 "${hooks}"/* "${local_hooks}"/*
 rm -f -- "${SSH_ARGV_FILE}"
 status=0
