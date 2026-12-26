@@ -133,7 +133,10 @@ port_require_live() {
   launch="$(machine_running_invocation "$2" "${seconds}")" || status=$?
   if (( status )); then
     if [[ -n "${3:-}" ]] && (( BASH_MONOSECONDS >= $3 )); then return 124; fi
-    error 4 <<<"VM is not running in this store: $2"
+    error 4 <<MESSAGE
+Could not confirm a running VM owned by this store: $2
+Check its state with: virtdev status $2
+MESSAGE
   fi
   export _VIRTDEV_CONNECT_LAUNCH="${launch}"
   port_require value "$2"
