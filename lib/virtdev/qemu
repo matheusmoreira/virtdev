@@ -127,3 +127,20 @@ qemu_network_command() {
     -device "${network_device}"
   )
 }
+
+# qemu_gpu_arguments <out> <gpu-bdf> <audio-bdf>
+# Project-only, behind a virtual root port. Never forward the physical bridge.
+qemu_gpu_arguments() {
+  local -n _gpu_args="${1}"
+  local -r gpu="${2}" audio="${3}"
+  local LC_ALL=C
+  [[ "${gpu}" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.0$ &&
+     "${audio}" == "${gpu%.0}.1" ]] || return 1
+  # Keep firmware output on the emulated boot display.
+  _gpu_args=(
+    -vga std
+    -device "pcie-root-port,id=vd-gpu-port,bus=pcie.0,chassis=1,hotplug=off"
+    -device "vfio-pci,host=${gpu},bus=vd-gpu-port,addr=0.0,multifunction=on,id=vd-gpu-0"
+    -device "vfio-pci,host=${audio},bus=vd-gpu-port,addr=0.1,id=vd-gpu-1"
+  )
+}

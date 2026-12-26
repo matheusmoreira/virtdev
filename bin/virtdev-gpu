@@ -2,6 +2,7 @@
 # shellcheck disable=SC2154  # helper path supplied by import
 # virtdev-gpu template <project> <device>  Print a proposed host policy.
 # virtdev-gpu check <project>              Check a launch without attaching.
+# virtdev-gpu status <project>             Print stopped, none, attached or unknown.
 # Exit 1 for failed checks, 2/3 for invalid/missing projects, 64 for usage.
 set -euo pipefail
 
@@ -12,11 +13,11 @@ import arguments project gpu
 # shellcheck disable=SC2034  # parser uses namerefs
 declare -A spec=() flags=()
 # shellcheck disable=SC2034
-declare -a spec_positionals=('check|template' project 'device?') positional=()
+declare -a spec_positionals=('check|template|status' project 'device?') positional=()
 arguments_parse spec flags positional "$@"
 set -- "${positional[@]}"
 case "${1}:$#" in
-  template:3|check:2) ;;
+  template:3|check:2|status:2) ;;
   *) error 64 <<<"$(arguments_usage spec)" ;;
 esac
 validate_project_name "${2}"
@@ -31,5 +32,26 @@ case "${1}" in
       || error 1 <<<'GPU preflight failed. No devices were assigned.'
     IFS=, read -r limit gpu audio group _ <<< "${token}"
     printf 'gpu=%s audio=%s group=%s memlock_mib=%s\n' "${gpu}" "${audio}" "${group}" "${limit}"
+    ;;
+  status)
+    unit="virtdev-${2}"
+    deadline_capture active "$(( BASH_MONOSECONDS + 3 ))" 1 \
+      systemctl --user show "${unit}" --property=ActiveState --value \
+      2>/dev/null || active=''
+    case "$(machine_state_from_active "${active}")" in
+      stopped) printf 'stopped\n'; exit 0 ;;
+      running)
+        if pair="$(gpu_live_pair "${unit}" "${directory}")"; then
+          if [[ "${pair}" == none ]]; then
+            printf 'none\n'
+          else
+            printf 'attached\n'
+          fi
+          exit 0
+        fi
+        ;;
+    esac
+    printf 'unknown\n'
+    exit 1
     ;;
 esac

@@ -76,6 +76,11 @@ installed_bin="${install_root}/opt/virtdev/bin"
 PATH="${installed_bin}:/usr/bin" HOME="${test_tmp}" \
   "${installed_bin}/virtdev" --help > "${test_tmp}/help"
 grep -Fqx '  create' "${test_tmp}/help"
+grep -Fqx '  gpu' "${test_tmp}/help"
+"${installed_bin}/virtdev" help gpu > "${test_tmp}/gpu-help"
+grep -Fq 'check|template|status' "${test_tmp}/gpu-help"
+"${installed_bin}/virtdev" help start > "${test_tmp}/start-help"
+grep -Fq -- '--gpu' "${test_tmp}/start-help"
 
 probe_bin="${test_tmp}/probe-bin"
 mkdir -- "${probe_bin}"

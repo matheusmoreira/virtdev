@@ -3,7 +3,9 @@
 # Optional, host-authorized display/audio assignment. No PCI selection or
 # resource-limit changes on ordinary starts.
 set -euo pipefail
-import integer
+import integer deadline runtime qmp
+# shellcheck disable=SC2034  # reserved supervisor result while still in the shim
+readonly gpu_check_exit_code=88
 
 # gpu_prepare <result> <project-dir> <guest-MiB>
 # Freeze the verified PCI inventory, including the group for this invocation
@@ -25,4 +27,20 @@ gpu_prepare() {
   timeout --kill-after=1 15 systemd-run --user --quiet --pipe --wait --collect \
     --property="LimitMEMLOCK=${limit}M" -- "${helper}" probe "${frozen}" || return 1
   _gpu_result="${frozen}"
+}
+
+# gpu_live_pair <unit> <project-dir>
+# Check both sides of the observation against the same supervisor and QEMU.
+# No persistent GPU state or mutable policy participates in live status.
+gpu_live_pair() {
+  local -r unit="${1}" directory="${2}" deadline=$(( BASH_MONOSECONDS + 8 ))
+  local owner pid result current
+  deadline_capture owner "${deadline}" 1 systemctl --user show "${unit}" \
+    --property=ExecMainPID --value || return 1
+  pid="$(runtime_qemu_pid "${directory}" "${owner}")" || return 1
+  result="$(qmp_gpu_pair "$(runtime_qmp_sock "${directory}")")" || return 1
+  deadline_capture current "${deadline}" 1 systemctl --user show "${unit}" \
+    --property=ExecMainPID --value || return 1
+  [[ "${current}" == "${owner}" && "$(runtime_qemu_pid "${directory}" "${owner}")" == "${pid}" ]] || return 1
+  printf '%s\n' "${result}"
 }

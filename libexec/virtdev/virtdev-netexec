@@ -3,7 +3,7 @@
 # Per-VM supervisor. A private backend pipe proves listener/connection readiness.
 # QEMU and backend are children in the same systemd unit; QEMU's exit remains
 # the unit's exit. A ready backend's death leaves QEMU offline until restart.
-# Reserved startup exits: 83 missing backend, 84 backend failure, 86 missing QEMU.
+# Reserved startup exits: 83 missing backend, 84 backend failure, 86 missing QEMU, 88 GPU check.
 
 set -euo pipefail
 
@@ -13,7 +13,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../lib/virtdev/import
 import error arguments network port runtime
 
 # shellcheck disable=SC2034  # consumed through namerefs
-declare -A spec=([runtime-dir]=required [forward]=value [zone]=value [inspect]=value)
+declare -A spec=([runtime-dir]=required [forward]=value [zone]=value [inspect]=value [gpu]=value)
 # shellcheck disable=SC2034
 declare -A spec_placeholders=([runtime-dir]=path [forward]=port [zone]=zone [inspect]=socket)
 # shellcheck disable=SC2034
@@ -89,6 +89,16 @@ network_zone_command policy_argv "${zone}" \
 backend_argv=("${backend}" "--socket=${socket}" --ready-fd=1 "${policy_argv[@]}")
 [[ -z "${forward_port}" ]] || backend_argv+=("--ssh-port=${forward_port}")
 [[ -z "${flags[inspect]:-}" ]] || backend_argv+=("--inspect=${flags[inspect]}")
+
+connect_timeout=5
+if [[ -n "${flags[gpu]}" ]]; then
+  # Check the actual transient unit's limits and the frozen device selection
+  # before either child starts. Never look up user policy again here.
+  import gpu
+  "${virtdev_libexec_directory}/virtdev-vfio" probe "${flags[gpu]}" \
+    || error "${gpu_check_exit_code}" <<<'GPU service check failed before launching QEMU.'
+  connect_timeout=30
+fi
 
 runtime_remove_artifact "${runtime_dir}/network.stopped"
 runtime_remove_artifact "${runtime_dir}/network.stopped.tmp"
@@ -192,7 +202,7 @@ if [[ -n "${qemu_identity}" ]]; then
     "${qemu_pid}" "${qemu_identity}"
 fi
 record=''
-if ! IFS= read -r -t 5 -u "${ready_fd}" record || [[ "${record}" != connected ]]; then
+if ! IFS= read -r -t "${connect_timeout}" -u "${ready_fd}" record || [[ "${record}" != connected ]]; then
   qemu_state=0
   current_identity="$(runtime_process_identity "${qemu_pid}" 2>/dev/null)" || qemu_state=$?
   (( qemu_state != 2 )) || error 87 <<<'QEMU process state is indeterminate; preserve runtime controls.'

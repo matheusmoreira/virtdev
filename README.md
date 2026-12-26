@@ -157,22 +157,32 @@ virtdev start myproject           # boot again later
 
 ### Dedicated GPU
 
-Experimental on x86-64. Reserve a secondary PCIe GPU and its HDA audio
-function on `vfio-pci` at boot. Keep a separate host boot display and
+Experimental on x86-64. Use `--gpu` on an individual project start for
+headless rendering with a dedicated device. Ordinary starts and automated
+rebuilds keep the existing software path. An unsuccessful GPU request
+fails the launch.
+
+Reserve a secondary PCIe GPU and its HDA audio function on `vfio-pci`
+at boot. Keep a separate host boot display and
 leave the physical upstream bridge with the host. Verify DMA and interrupt
 remapping in the boot log and keep the reservation on recovery boots too.
 Choose one project you trust with the whole device. Firmware and device
 state can survive guest shutdown.
 
-Generate a candidate host policy from the actual display address. Inspect
-the JSON before saving it. These examples use a project named `flight`.
+Generate a candidate host policy from the actual display address. These
+examples use a project named `flight`. Run them in the same Bash session.
 
 ```bash
-virtdev gpu template flight 0000:01:00.0
+candidate=$(virtdev gpu template flight 0000:01:00.0) && printf '%s\n' "$candidate"
+```
+
+Inspect the JSON before saving it. The following commands refuse to
+overwrite an existing policy.
+
+```bash
 config="${XDG_CONFIG_HOME:-$HOME/.config}/virtdev"
 mkdir -p "$config"
-(umask 077; set -C; virtdev gpu template flight 0000:01:00.0 > "$config/gpu")
-VIRTDEV_VM_MEMORY=16384 virtdev gpu check flight
+(umask 077; set -C; printf '%s\n' "${candidate:?missing GPU policy}" > "$config/gpu")
 ```
 
 The single `gpu` file binds the canonical store and project name to the
@@ -187,25 +197,47 @@ unsafe interrupts or no-IOMMU mode. For example, inspect the current
 group on the host with
 
 ```bash
-group=$(readlink -e /sys/bus/pci/devices/0000:01:00.0/iommu_group)
-ls -l "$group/devices"
+group=$(readlink -e /sys/bus/pci/devices/0000:01:00.0/iommu_group) &&
+    ls -l "$group/devices"
 sudo journalctl -kb -g 'DMAR|IOMMU|remapping'
 ```
 
 After review, an administrator can delegate this boot's group node to
-the launching account, for example with
-`sudo setfacl -m "u:$(id -u):rw" "/dev/vfio/${group##*/}"`.
-This grants access to other processes of that account too. Leave the
-control device alone. Remove the grant after the VM stops with
-`sudo setfacl -x "u:$(id -u)" "/dev/vfio/${group##*/}"`.
+the launching account. This grants access to other processes of that
+account too. Leave the control device alone.
 
-Run `gpu check` again. It tests access and VFIO group viability in a
+```bash
+node="/dev/vfio/${group##*/}"
+[[ -c "$node" ]] && sudo setfacl -m "u:$(id -u):rw" "$node"
+```
+
+Run `gpu check` while the project is stopped. It tests access and VFIO group viability in a
 temporary systemd user service. It checks the effective locked memory
 limit and available RAM against guest RAM plus 1024 MiB. If the manager's
 hard limit is too low, configure the specific `user@UID.service` instance
 on the host and restart the manager at a safe time. This interrupts
 running VMs. The check does not pin RAM, start a VM, reset the GPU or
 change permissions.
+
+```bash
+export VIRTDEV_VM_MEMORY=16384
+virtdev gpu check flight
+virtdev start flight --gpu
+virtdev gpu status flight
+virtdev wait flight
+virtdev ssh flight
+```
+
+The example requests 16 GiB guest RAM and a 17 GiB lock limit. Choose
+sizes that leave room for the host. `attached` means that the running QEMU
+instance has both VFIO devices. Check driver initialization and the selected
+application renderer inside the guest. Keep SSH and your existing network
+zone. No host render node or display server is needed by virtdev.
+
+After `virtdev stop flight`, both functions stay on `vfio-pci`. Remove
+the grant with `sudo setfacl -x "u:$(id -u)" "${node:?}"`. A later
+`virtdev start flight` omits the pair. If a reset fails, leave the GPU
+reserved and investigate before retrying with the same owner.
 
 ### Provisioning
 
@@ -377,7 +409,7 @@ All commands are available as `virtdev <command>` (dispatcher) or
 | Command | Description |
 |---------|-------------|
 | `virtdev-create <project>` | Derive a project VM from the sealed base |
-| `virtdev-start <project> [--zone <zone>] [--unfiltered] [port]` | Start VM as a systemd user service. `<zone>` is `none`/`wan`/`lan`/`full` or a custom zone; default is the project's `zone` file (else `none`); `--zone` overrides; `--unfiltered` selects the full zone |
+| `virtdev-start <project> [--gpu] [--zone <zone>] [--unfiltered] [port]` | Start VM as a systemd user service. `--gpu` requests the approved device pair. `<zone>` is `none`/`wan`/`lan`/`full` or a custom zone. The project's `zone` file supplies the default (else `none`). `--zone` overrides it. `--unfiltered` selects the full zone |
 | `virtdev-stop <machine>` | ACPI shutdown with SIGTERM fallback (`machine` is a project or `maintenance`) |
 | `virtdev-move <old-name> <new-name>` | Rename a project (must be stopped) |
 | `virtdev-destroy [-y] <project>` | Delete a project VM (confirmation required) |
@@ -404,6 +436,7 @@ All commands are available as `virtdev <command>` (dispatcher) or
 | `virtdev-port <machine>` | Print SSH port of a running virtual machine |
 | `virtdev-gpu template <project> <device>` | Print a candidate dedicated GPU policy |
 | `virtdev-gpu check <project>` | Check VFIO launch prerequisites |
+| `virtdev-gpu status <project>` | Print `stopped`, `none`, `attached` or `unknown` (exit 1 for unknown) |
 | `virtdev-pid <machine>` | Print QEMU process ID |
 | `virtdev-path <machine> [resource]` | Print an existing machine data/runtime resource path |
 | `virtdev-disk <project>` | Show disk usage info |

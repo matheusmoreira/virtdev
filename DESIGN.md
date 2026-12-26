@@ -455,6 +455,8 @@ QEMU flags of note:
 - `-device virtio-serial` + `-device virtserialport` — progress channel (install time)
 - `-virtfs local,...` — 9p pacman cache sharing (install and maintenance)
 - `-display none` — headless
+- Optional `start --gpu` adds one virtual PCIe root port and two
+  `vfio-pci` functions on the same slot. See [dedicated GPU](#dedicated-gpu).
 - `-chardev socket ... -monitor` — QEMU HMP monitor via Unix socket (virtdev-stop's
   ACPI `system_powerdown`, interactive `virtdev-monitor`)
 - `-chardev socket,id=qmp,...,server=on,wait=off -mon chardev=qmp,mode=control` — host-side
@@ -499,6 +501,44 @@ removing sockets. A host SIGTERM may surface as a signal-derived status or as
 0 when QEMU handles the signal; neither value proves guest shutdown.
 `virtdev-start` calls `reset-failed` before `systemd-run` to clear any residual
 state from a previous failed start.
+
+### Dedicated GPU
+
+Of the VM launch paths, only an ordinary project's explicit `start --gpu`
+consults the host policy. The emulated VGA device stays available to OVMF.
+The Python helper reads at most 4096 bytes from an owner-controlled JSON
+file, rejects duplicate or unknown fields and compares the entire profile
+with a fresh inventory. No value from the file becomes a free-form QEMU
+option. The approved owner is a canonical store and project name. Reusing
+that name requires the same trust in the replacement guest. The operator
+controls the policy and the whole host account can access any delegated
+device. Keep the device on VFIO between launches.
+
+The supported topology is a secondary display controller at function 0
+with HDA at function 1 on a dedicated downstream bus. Their native IOMMU
+group may include the upstream bridge. The checks require a translated
+default domain, at most MSI reservations, a reported reset method, remapped
+x86 IRQs and the safe VFIO type1 backend. The reset method only establishes
+what the kernel can attempt. A guest can change device state across boots.
+Direct assignment avoids a host graphics renderer but retains the platform
+firmware, PCI, IOMMU, VFIO, KVM and QEMU trust boundaries.
+
+Under the store lock, before removing stale runtime controls, the launcher
+freezes the PCI identities and live group. A disposable service probes the
+actual MEMLOCK allowance, available memory, QEMU device support and
+[VFIO group viability](https://docs.kernel.org/driver-api/vfio.html).
+The supervisor repeats the checks using the same selection in the actual
+unit before starting either child. The probe closes the group descriptor
+without attaching a container. The kernel arbitrates competing QEMU opens.
+Failure during preflight exits 25. Ordinary launches keep the original
+resource limits, deadlines and command line.
+
+After network and QMP readiness, the GPU path checks the live supervisor
+and QEMU identities around a bounded QMP observation. It verifies the
+virtual port and both VFIO types, realized properties and host addresses.
+An unconfirmed attachment exits 26 through the normal failed-start cleanup
+before publishing the port. `gpu status` uses the same observation even if
+the policy has been removed. Guest driver readiness is a separate check.
 
 ### Per-VM networking and lifecycle
 
@@ -649,7 +689,7 @@ actual location. PKGBUILD installs `lib/virtdev/*` as a sibling of
 | `recreate-result` | stable recreate results and phase/state mappings shared with orchestrators | 20–29 |
 | `stop-result` | shared stopped-with-incomplete-cleanup result | 7 |
 | `qemu` | shared QEMU argv construction; the network-isolation security boundary keeping `start` and `maintain` flags byte-identical | none |
-| `qmp` | bounded, transport-only QMP client (`qmp_query_running_once`, `qmp_query_running`, `qmp_wait_shutdown`, `qmp_quit`); lifecycle ownership decisions remain outside the transport | none |
+| `qmp` | bounded QMP client for running state, VFIO device identity, guest shutdown and quit. Lifecycle ownership decisions remain outside the transport | none |
 | `confirm` | interactive confirmation prompts (`confirm_word`, `confirm_proceed`) | none (caller-supplied) |
 | `terminal` | terminal-aware output via terminfo/tput (`terminal_init`, `terminal_write`, `terminal` array); lazy-inits on first `terminal_write` call using the color mode from `arguments_parse` | none |
 
@@ -726,6 +766,7 @@ during a maintenance session.
 | `virtdev-maintain` | Boot sealed base for maintenance, reseal after poweroff       |
 | `virtdev-move`     | Rename a project (directory rename, backups, markers)         |
 | `virtdev-create`   | Derive a project VM from the sealed base                     |
+| `virtdev-gpu`      | Generate a host policy, check VFIO prerequisites or query live attachment |
 | `virtdev-start`    | Start a project VM as a transient systemd user service; assigns SSH port |
 | `virtdev-stop`     | Clean ACPI shutdown; SIGTERM fallback                        |
 | `virtdev-ssh`      | SSH with strict project identity; separates bounded client options from remote argv |

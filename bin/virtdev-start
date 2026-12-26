@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2154  # virtdev_bin_directory provided by lib/virtdev/import
 #
-# virtdev-start <project> [port]
+# virtdev-start <project> [port] [--gpu]
 #
 # Starts a project virtual machine as a transient systemd user service.
 # The VM runs in the background, and systemd tracks the process.
@@ -13,6 +13,8 @@
 # for activation timeout, 17 for cleanup/publication failure, 18/19 for a
 # missing/failed backend, 20 for missing QEMU.
 # Missing socat or jq exits 23; an indeterminate host-port probe exits 24.
+# An explicit GPU request exits 25 on preflight failure or 26 if attachment
+# cannot be confirmed. No other start inherits a previous GPU request.
 # Guest boot remains asynchronous.
 # Shared SSH preflights propagate exit 103 for corrupt project host identity and
 # exit 104 for a missing or incompatible guest transport contract.
@@ -52,7 +54,7 @@ if ! integer_is_bounded_positive "${VIRTDEV_STOP_TIMEOUT}" 86400; then
 fi
 
 # shellcheck disable=SC2034  # spec/companions read via nameref
-declare -A spec=([zone]=value [unfiltered]=bool [inspect]=value)
+declare -A spec=([zone]=value [unfiltered]=bool [inspect]=value [gpu]=bool)
 # shellcheck disable=SC2034
 declare -A spec_placeholders=([zone]=zone [inspect]=socket)
 # shellcheck disable=SC2034
@@ -236,6 +238,23 @@ MESSAGE
 
 require_terminal_unit
 
+declare -a gpu_args=() gpu_properties=()
+gpu_token=''
+activation_timeout=5
+qmp_timeout=5
+if [[ "${flags[gpu]}" == 1 ]]; then
+  import gpu
+  gpu_prepare gpu_token "${project_directory}" "${VIRTDEV_VM_MEMORY}" \
+    || error 25 <<<"GPU preflight failed. Run virtdev gpu check ${project}."
+  IFS=, read -r gpu_limit gpu_display gpu_audio _ <<< "${gpu_token}"
+  qemu_gpu_arguments gpu_args "${gpu_display}" "${gpu_audio}" \
+    || error 25 <<<'Invalid GPU device pair.'
+  gpu_properties=("--property=LimitMEMLOCK=${gpu_limit}M")
+  # Allow extra startup time only for VFIO checks, resetting and pinning RAM.
+  activation_timeout=15
+  qmp_timeout=30
+fi
+
 ssh_host_identity_ensure "${project}"
 ssh_host_key="$(ssh_host_identity_key "${project}")"
 
@@ -346,7 +365,8 @@ printf >&2 "Starting project virtual machine %s on SSH port %d...\n" "${project}
 declare -a qemu_argv=()
 qemu_command qemu_argv \
     "${project_directory}" "${project_directory}" "${project}" \
-    "${ssh_host_key}" "${VIRTDEV_VM_MEMORY}" "${VIRTDEV_VM_CPUS}" "${OVMF_CODE}"
+    "${ssh_host_key}" "${VIRTDEV_VM_MEMORY}" "${VIRTDEV_VM_CPUS}" "${OVMF_CODE}" \
+    "${gpu_args[@]}"
 
 # --collect intentionally omitted: it sets CollectMode=inactive-or-failed,
 # which would let systemd garbage-collect a failed unit before anything
@@ -360,6 +380,7 @@ declare -a netexec_opts=(
 )
 
 [[ -z "${flags[inspect]:-}" ]] || netexec_opts+=(--inspect "${flags[inspect]}")
+[[ -z "${gpu_token}" ]] || netexec_opts+=(--gpu "${gpu_token}")
 
 # External unit operations are outside the store lock; close that window before
 # submitting a new owner for the same runtime paths.
@@ -376,6 +397,7 @@ systemd-run \
     --setenv="VIRTDEV_STOP_MONITOR_SOCK=$(runtime_monitor_sock "${project_directory}")" \
     --property="ExecStop=${virtdev_libexec_directory}/virtdev-stop-acpi ${project} \${MAINPID}" \
     --property="TimeoutStopSec=${VIRTDEV_STOP_TIMEOUT}" \
+    "${gpu_properties[@]}" \
     -- \
     "${virtdev_libexec_directory}/virtdev-netexec" \
         "${netexec_opts[@]}" \
@@ -394,7 +416,7 @@ unit_owned=1
 
 # Activation and QMP readiness share one lifecycle boundary. The CLI maps its
 # structured result to stable public exit codes.
-lifecycle_wait_ready "${unit}" "${project_directory}" 5 5 \
+lifecycle_wait_ready "${unit}" "${project_directory}" "${activation_timeout}" "${qmp_timeout}" \
   && classify=0 || classify=$?
 state="${VIRTDEV_LIFECYCLE_ACTIVE_STATE}"
 exit_status="${VIRTDEV_LIFECYCLE_EXIT_STATUS}"
@@ -428,6 +450,10 @@ so the network backend was never started. Install QEMU and retry:
 MESSAGE
     ;;
   "${lifecycle_qemu_crashed}")
+    if [[ -n "${gpu_token}" && "${launch_phase}" == "${runtime_launch_phase_shim}" \
+        && "${exit_status}" == "${gpu_check_exit_code}" ]]; then
+      error 25 <<<"GPU service check failed before QEMU started. See journalctl --user -u ${unit}."
+    fi
     error 12 <<MESSAGE
 Unit exited before becoming active: ${unit}
 ActiveState: ${state}
@@ -440,7 +466,7 @@ MESSAGE
     ;;
   "${lifecycle_activation_timeout}")
     error 16 <<MESSAGE
-Unit/QEMU launch did not become ready within 5s: ${unit}
+Unit/QEMU launch did not become ready within ${activation_timeout}s: ${unit}
 ActiveState: ${state:-unknown}
 Launch phase: ${launch_phase}
 systemd-run reported success, but QEMU ownership was not confirmed.
@@ -470,6 +496,15 @@ Investigate: systemctl --user status ${unit}
 MESSAGE
     ;;
 esac
+
+if [[ -n "${gpu_token}" ]]; then
+  if ! attached="$(gpu_live_pair "${unit}" "${project_directory}")" \
+      || [[ "${attached}" != "${gpu_display},${gpu_audio}" ]] \
+      || ! qmp_query_running_once "$(runtime_qmp_sock "${project_directory}")" 2 \
+      || ! runtime_network_ready "${project_directory}" "${port}"; then
+    error 26 <<<"Could not confirm both VFIO devices on the running QEMU instance for ${unit}."
+  fi
+fi
 
 # Publish the running signal last and atomically.
 if ! lifecycle_publish_ready "${project_directory}" "${port}"; then

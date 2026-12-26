@@ -7,6 +7,8 @@
 # Public:
 #   qmp_query_running <sock> <deadline>
 #   qmp_query_running_once <sock> <probe-timeout>
+#   qmp_gpu_pair <sock>
+#     Print none or the two host PCI addresses. Fail on incomplete evidence.
 #   qmp_wait_shutdown <sock> <deadline> <unit>
 #     Requires -no-shutdown and accepts only status=shutdown,running=false.
 #     A zero deadline is unbounded; VIRTDEV_QMP_WAIT_STATE explains failure.
@@ -352,4 +354,48 @@ qmp_quit() {
   response="$(_qmp_response_for_id "${reply}" "${quit_id}")" || return 1
   jq -e 'type == "object" and has("return") and ((.return | type) == "object")' \
     <<< "${response}" >/dev/null 2>&1
+}
+
+# qmp_gpu_pair <sock>
+# Return "none" only on a positive inventory with no virtdev GPU objects.
+# A partial attachment, failed query or unexpected type is indeterminate.
+qmp_gpu_pair() {
+  local -r sock="${1}"
+  local reply response inventory index property name value
+  local -a queries=() hosts=()
+  reply="$(_qmp_exchange "${sock}" 2 gpu-list \
+    '{"execute":"qom-list","arguments":{"path":"/machine/peripheral"},"id":"gpu-list"}')" || return 1
+  response="$(_qmp_response_for_id "${reply}" gpu-list)" || return 1
+  inventory="$(jq -er '
+    .return | select(type == "array" and all(.[]; (.name|type) == "string" and (.type|type) == "string")) |
+    [.[] | select(.name | startswith("vd-gpu-")) | [.name, .type]] | sort |
+    if . == [] then "none"
+    elif . == [["vd-gpu-0","child<vfio-pci>"], ["vd-gpu-1","child<vfio-pci>"],
+               ["vd-gpu-port","child<pcie-root-port>"]] then "pair"
+    else empty end
+  ' <<< "${response}")" || return 1
+  if [[ "${inventory}" == none ]]; then
+    printf 'none\n'
+    return 0
+  fi
+
+  # Use host PCI addresses, independent of firmware enumeration in the guest.
+  for index in 0 1; do
+    for property in realized host; do
+      printf -v name '{"execute":"qom-get","arguments":{"path":"/machine/peripheral/vd-gpu-%s","property":"%s"},"id":"gpu-%s-%s"}' \
+        "${index}" "${property}" "${index}" "${property}"
+      queries+=("${name}")
+    done
+  done
+  reply="$(_qmp_exchange "${sock}" 2 gpu-1-host "${queries[@]}")" || return 1
+  for index in 0 1; do
+    response="$(_qmp_response_for_id "${reply}" "gpu-${index}-realized")" || return 1
+    jq -e '.return == true' <<< "${response}" >/dev/null || return 1
+    response="$(_qmp_response_for_id "${reply}" "gpu-${index}-host")" || return 1
+    value="$(jq -er '.return | select(type == "string" and test("^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f][.][01]$"))' \
+      <<< "${response}")" || return 1
+    hosts+=("${value}")
+  done
+  [[ "${hosts[0]}" == *.0 && "${hosts[1]}" == "${hosts[0]%.0}.1" ]] || return 1
+  printf '%s,%s\n' "${hosts[@]}"
 }
