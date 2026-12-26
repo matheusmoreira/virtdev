@@ -160,8 +160,8 @@ A backend failure leaves QEMU available via the console. The service
 stop hook sends ACPI once. Confirming a terminal unit alone does not
 prove a clean guest filesystem shutdown.
 
-The SSH connection helper holds the name lock while checking the owner,
-launch ID and live endpoint and opening the TCP socket. OpenSSH receives
+SSH connections share the name lock while each checks the owner,
+launch ID and live endpoint and opens its TCP socket. OpenSSH receives
 the connected descriptor with `ProxyUseFdpass`. It authenticates the
 server on every connection. The lock ends before the session. `wait`
 prepares the SSH options once and checks elapsed time and the original

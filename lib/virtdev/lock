@@ -253,12 +253,23 @@ lock_acquire_transfer_target() {
 # systemd user units share one namespace across stores. All acquisitions are
 # nonblocking, so taking the source and destination in either order is safe.
 lock_machine() {
-  local name fd
+  _lock_units --exclusive "$@"
+}
+
+# Connections can overlap. A lifecycle change still needs exclusive access
+# until every connecting client has a bound socket or has given up.
+lock_connection() {
+  _lock_units --shared "$1"
+}
+
+_lock_units() {
+  local mode="$1" name fd
+  shift
   local root="/run/user/${EUID}/virtdev/units"
   (umask 077; mkdir -p -- "${root}") || lock_setup_die "Cannot create ${root}"
   for name in "$@"; do
     [[ "${name}" =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || lock_setup_die "Invalid unit name"
     exec {fd}>>"${root}/${name}.lock" || lock_setup_die "Cannot open lock for ${name}"
-    flock -n "${fd}" || error 75 <<<"Another operation is using virtdev-${name}."
+    flock -n "${mode}" "${fd}" || error 75 <<<"Another operation is using virtdev-${name}."
   done
 }

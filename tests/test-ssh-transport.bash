@@ -235,6 +235,18 @@ if (( status != 0 )) \
   exit 1
 fi
 
+# Hold the first pane at the connection boundary. A second client can
+# authenticate while lifecycle operations remain excluded.
+(
+  import lock
+  lock_connection alpha
+  status=0
+  "${repository}/bin/virtdev-stop" alpha >"${test_tmp}/busy" 2>&1 || status=$?
+  (( status == 75 ))
+  timeout 10 "${live_argv[@]}" "$(id -un)@127.0.0.1" true
+)
+printf 'ok - concurrent SSH connections retain the lifecycle lock\n'
+
 poll_input="${test_tmp}/poll-input"
 printf 'preserved\n' > "${poll_input}"
 exec {poll_input_fd}< "${poll_input}"
