@@ -75,20 +75,6 @@ if ! qmp_query_running "${event_before_running_sock}" 2; then
   exit 1
 fi
 
-nested_shutdown_sock="${test_tmp}/nested-shutdown.sock"
-start_qmp_server nested-shutdown "${nested_shutdown_sock}"
-if _qmp_query_shutdown_once "${nested_shutdown_sock}" 1; then
-  printf 'shutdown state from a nested QMP event was accepted\n' >&2
-  exit 1
-fi
-
-nested_quit_sock="${test_tmp}/nested-quit.sock"
-start_qmp_server nested-quit "${nested_quit_sock}"
-if qmp_quit "${nested_quit_sock}" 1; then
-  printf 'quit acknowledgement from a nested QMP event was accepted\n' >&2
-  exit 1
-fi
-
 for nul_mode in nul-token nul-id nul-prefix; do
   run_running_exchange "${nul_mode}"
   if (( exchange_status == 0 )); then

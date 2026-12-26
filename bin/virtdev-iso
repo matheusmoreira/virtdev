@@ -278,7 +278,7 @@ fi
 mkdir -p "${work_directory}" "${profile_directory}"
 
 printf >&2 "Copying profile: '%s'\n" "${profile}"
-cp -r "${profile}/." "${profile_directory}/"
+cp -R "${profile}/." "${profile_directory}/"
 for obsolete_tree in "${profile_directory}/grub" \
     "${profile_directory}/syslinux"; do
   obsolete_mount=''
@@ -293,7 +293,7 @@ done
 rm -f -- "${profile_directory}/efiboot/loader/entries/"*.conf
 
 printf >&2 'Overlaying ISO configuration files...\n'
-cp -r "${iso_profile}/." "${profile_directory}/"
+cp -R "${iso_profile}/." "${profile_directory}/"
 
 printf >&2 'Sweeping stale ISOs from output directory...\n'
 find "${output_directory}" -maxdepth 1 -name '*-x86_64.iso' -exec rm -f {} +

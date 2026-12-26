@@ -1,9 +1,5 @@
 #!/usr/bin/env bash
-# qemu library: the shared QEMU argv for project and maintenance machines.
-#
-# This owns the shared network-isolation baseline. Start uses it directly;
-# maintenance appends explicit shutdown-policy and cache arguments.
-#
+# QEMU arguments for the installer and named VMs.
 # Public:
 #   qemu_suboption_encode <variable>
 #       Double each comma in the variable's value for interpolation into a
@@ -13,11 +9,11 @@
 #                <ssh_host_key> <memory> <cpus> <ovmf_code> [extra_args...]
 #       Build the argv after the `virtdev-netexec ... --` boundary without
 #       spawning it. disk_dir holds the images; sock_dir holds the HMP, QMP,
-#       serial, and network sockets. They differ during maintenance. Fixed-field
+#       serial, and network sockets. Fixed-field
 #       values are comma-encoded here; callers embedding values in trusted
 #       extra_args must encode those values before calling.
 #
-#       The fixed isolation baseline is writable qcow2 deltas, read-only OVMF
+#       The fixed isolation baseline is independent writable disks, read-only OVMF
 #       code, Ethernet stream networking (never SLIRP), no display, and host-only
 #       HMP/QMP control sockets.
 #
@@ -101,7 +97,7 @@ qemu_command() {
   fi
 }
 
-# Shared by installer, projects and maintenance: no alternate user/SLIRP path.
+# Shared by installer and VMs: no alternate user/SLIRP path.
 qemu_network_command() {
   local -n _qn_command="${1}"
   local -r sock_dir="${2}"

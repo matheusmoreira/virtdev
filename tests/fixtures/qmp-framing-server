@@ -107,17 +107,5 @@ while IFS= read -r request; do
     *'"execute":"query-status"'*'"id":"virtdev-query-running"'*)
       emit_running_reply
       ;;
-    *'"execute":"query-status"'*'"id":"virtdev-query-shutdown"'*)
-      [[ "${QMP_TEST_MODE}" == nested-shutdown ]] || exit 2
-      printf '%s\n' \
-        '{"event":"SHUTDOWN_TEST","data":{"id":"virtdev-query-shutdown","status":"shutdown","running":false}}' \
-        '{"error":{"class":"GenericError"},"id":"virtdev-query-shutdown"}'
-      ;;
-    *'"execute":"quit"'*'"id":"virtdev-quit"'*)
-      [[ "${QMP_TEST_MODE}" == nested-quit ]] || exit 2
-      printf '%s\n' \
-        '{"event":"QUIT_TEST","data":{"id":"virtdev-quit"}}' \
-        '{"error":{"class":"GenericError"},"id":"virtdev-quit"}'
-      ;;
   esac
 done

@@ -8,7 +8,6 @@ trap 'rm -rf -- "${test_tmp}"' EXIT
 
 fixture_bin="${test_tmp}/bin"
 mkdir "${fixture_bin}"
-ln -s "${repository}/tests/fixtures/qemu-img" "${fixture_bin}/qemu-img"
 # shellcheck disable=SC2016  # expanded by the generated fixture
 printf '#!/usr/bin/env bash\n: > "${SYSTEMD_RUN_MARKER:?}"\n' \
   > "${fixture_bin}/systemd-run"

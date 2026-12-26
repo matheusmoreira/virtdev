@@ -151,6 +151,7 @@ _trigger_wait_signal() {
   fi
 }
 
+# shellcheck disable=SC2034  # used by the SSH cleanup trap
 trigger_system_pre_done=0
 
 trigger_fire() {
@@ -177,6 +178,7 @@ trigger_fire() {
     trigger_run "${__trigger_fire_event}" \
       "${__trigger_fire_system_trigger}" __trigger_fire_system_output
     if [[ "${__trigger_fire_event}" == pre-ssh ]]; then
+      # shellcheck disable=SC2034  # used by the SSH cleanup trap
       trigger_system_pre_done=1
     fi
   fi

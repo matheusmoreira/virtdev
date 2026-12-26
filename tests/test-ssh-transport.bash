@@ -176,7 +176,7 @@ grep -Fqx 'serveraliveinterval 60' <<< "${effective}"
 grep -Fqx 'serveralivecountmax 3' <<< "${effective}"
 
 live_port=$(( 40000 + BASHPID % 20000 ))
-while /usr/bin/ss -H -ltn "sport = :${live_port}" | grep -q .; do
+while /usr/bin/ss -H -ltn "sport = :${live_port}" | grep . >/dev/null; do
   (( live_port++ ))
   (( live_port <= 65535 )) || {
     printf 'could not reserve a local SSH test port\n' >&2
@@ -203,7 +203,7 @@ printf '%s\n' \
 sshd_pid=$!
 sshd_ready=0
 for _ in {1..100}; do
-  if /usr/bin/ss -H -ltn "sport = :${live_port}" | grep -q .; then
+  if /usr/bin/ss -H -ltn "sport = :${live_port}" | grep . >/dev/null; then
     sshd_ready=1
     break
   fi

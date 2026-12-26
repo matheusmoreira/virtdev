@@ -148,19 +148,6 @@ if (( status != 1 || elapsed > 3 )) \
 fi
 stubborn_pid=''
 
-status=0
-started=${BASH_MONOSECONDS}
-SYSTEMCTL_ACTIVE_STATE=active \
-SYSTEMCTL_SHOW_DELAY=5 \
-  qmp_wait_shutdown "${qmp_sock}" 1 virtdev-test || status=$?
-elapsed=$(( BASH_MONOSECONDS - started ))
-if (( status != 1 || elapsed > 3 )) \
-    || [[ "${VIRTDEV_QMP_WAIT_STATE}" != timeout ]]; then
-  printf 'stalled QMP unit query returned %d/%s after %ds\n' \
-    "${status}" "${VIRTDEV_QMP_WAIT_STATE}" "${elapsed}" >&2
-  exit 1
-fi
-
 qmp_timeout="${test_tmp}/qmp.timeout"
 qmp_poll_sleep="${test_tmp}/qmp.sleep"
 _qmp_exchange() {

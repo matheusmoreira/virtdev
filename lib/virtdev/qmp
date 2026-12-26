@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2034  # VIRTDEV_QMP_WAIT_STATE is exported to callers
 #
-# Host-only QMP client for launch liveness and maintenance shutdown proof.
+# Host-only QMP client for launch liveness and GPU inventory.
 # qmp.sock lives in the 0700 runtime directory and is not exposed to the guest.
 #
 # Public:
@@ -9,13 +8,6 @@
 #   qmp_query_running_once <sock> <probe-timeout>
 #   qmp_gpu_pair <sock>
 #     Print none or the two host PCI addresses. Fail on incomplete evidence.
-#   qmp_wait_shutdown <sock> <deadline> <unit>
-#     Requires -no-shutdown and accepts only status=shutdown,running=false.
-#     A zero deadline is unbounded; VIRTDEV_QMP_WAIT_STATE explains failure.
-#   qmp_quit <sock> <deadline>
-#     Requires a command-specific acknowledgement; callers still prove the
-#     owning unit terminal.
-#
 # _qmp_exchange negotiates capabilities and returns bounded raw replies. Its
 # coprocess write end stays open so SHUT_WR cannot truncate a delayed response.
 #
@@ -32,14 +24,11 @@ readonly _qmp_reply_max_bytes=65536
 readonly _qmp_cleanup_reserve_ms=500
 readonly _qmp_kill_reserve_ms=250
 
-# Diagnostic only; `shutdown` is the sole positive result.
-VIRTDEV_QMP_WAIT_STATE=unknown
-
 _qmp_monotonic_milliseconds() {
   local -n _qmp_monotonic_result="${1}"
-  local uptime seconds fraction ignored
+  local uptime seconds fraction
 
-  IFS=' ' read -r uptime ignored < /proc/uptime || return 1
+  IFS=' ' read -r uptime _ < /proc/uptime || return 1
   [[ "${uptime}" =~ ^([0-9]+)\.([0-9]{1,3})$ ]] || return 1
   seconds="${BASH_REMATCH[1]}"
   fraction="${BASH_REMATCH[2]}000"
@@ -240,120 +229,6 @@ qmp_query_running() {
     sleep 0.2
   done
   return 1
-}
-
-# _qmp_reply_is_shutdown <raw-qmp-reply>
-# Require status=shutdown and running=false from one exchange.
-_qmp_reply_is_shutdown() {
-  local -r reply="${1}"
-  jq -e '
-    type == "object" and has("return") and
-    ((.return | type) == "object") and
-    (.return.status == "shutdown") and (.return.running == false)
-  ' <<< "${reply}" >/dev/null 2>&1
-}
-
-# _qmp_query_shutdown_once <qmp-sock> [timeout-seconds]
-# The command ID prevents a capabilities acknowledgement from matching.
-_qmp_query_shutdown_once() {
-  local -r qmp_sock="${1}" timeout_seconds="${2:-3}" \
-    query_id="virtdev-query-shutdown"
-  local reply response
-  reply="$(_qmp_exchange "${qmp_sock}" "${timeout_seconds}" "${query_id}" \
-    "{\"execute\":\"query-status\",\"id\":\"${query_id}\"}")" \
-    || return 1
-  response="$(_qmp_response_for_id "${reply}" "${query_id}")" || return 1
-  _qmp_reply_is_shutdown "${response}"
-}
-
-# qmp_wait_shutdown <qmp_sock> <deadline_seconds> <unit>
-qmp_wait_shutdown() {
-  local -r qmp_sock="${1}" deadline_seconds="${2}" unit="${3}"
-  if [[ "${deadline_seconds}" != 0 ]]; then
-    integer_is_bounded_positive "${deadline_seconds}" 86400 || return 1
-  fi
-  local deadline=0 unit_state exchange_timeout remaining unit_query_status
-  if (( deadline_seconds > 0 )); then
-    deadline=$(( BASH_MONOSECONDS + deadline_seconds ))
-  fi
-
-  VIRTDEV_QMP_WAIT_STATE=unknown
-  while true; do
-    if (( deadline_seconds > 0 && BASH_MONOSECONDS >= deadline )); then
-      VIRTDEV_QMP_WAIT_STATE=timeout
-      return 1
-    fi
-    unit_query_status=0
-    if (( deadline_seconds > 0 )); then
-      deadline_capture unit_state "${deadline}" 1 \
-        systemctl --user show "${unit}" \
-          --property=ActiveState --value 2>/dev/null \
-        || unit_query_status=$?
-    else
-      unit_state="$(systemctl --user show "${unit}" \
-        --property=ActiveState --value 2>/dev/null)" \
-        || unit_query_status=$?
-    fi
-    case "${unit_query_status}" in
-      0) ;;
-      124|137)
-        VIRTDEV_QMP_WAIT_STATE=timeout
-        return 1
-        ;;
-      *)
-        VIRTDEV_QMP_WAIT_STATE=manager-unreachable
-        return 1
-        ;;
-    esac
-    case "${unit_state}" in
-      active|activating)
-        ;;
-      inactive|failed)
-        VIRTDEV_QMP_WAIT_STATE=terminal
-        return 1
-        ;;
-      '')
-        VIRTDEV_QMP_WAIT_STATE=manager-unreachable
-        return 1
-        ;;
-      *)
-        # Transitional and unknown states prove neither shutdown nor ownership.
-        VIRTDEV_QMP_WAIT_STATE=nonterminal
-        return 1
-        ;;
-    esac
-
-    exchange_timeout=3
-    if (( deadline_seconds > 0 )); then
-      if (( BASH_MONOSECONDS >= deadline )); then
-        VIRTDEV_QMP_WAIT_STATE=timeout
-        return 1
-      fi
-      remaining=$(( deadline - BASH_MONOSECONDS ))
-      (( remaining < exchange_timeout )) && exchange_timeout=${remaining}
-    fi
-    if _qmp_query_shutdown_once "${qmp_sock}" "${exchange_timeout}"; then
-      VIRTDEV_QMP_WAIT_STATE=shutdown
-      return 0
-    fi
-    if (( deadline_seconds > 0 && BASH_MONOSECONDS >= deadline )); then
-      VIRTDEV_QMP_WAIT_STATE=timeout
-      return 1
-    fi
-    sleep 0.2
-  done
-}
-
-# qmp_quit <qmp_sock> <timeout_seconds>
-qmp_quit() {
-  local -r qmp_sock="${1}" timeout_seconds="${2}" quit_id="virtdev-quit"
-  integer_is_bounded_positive "${timeout_seconds}" 86400 || return 1
-  local reply response
-  reply="$(_qmp_exchange "${qmp_sock}" "${timeout_seconds}" "${quit_id}" \
-    "{\"execute\":\"quit\",\"id\":\"${quit_id}\"}")" || return 1
-  response="$(_qmp_response_for_id "${reply}" "${quit_id}")" || return 1
-  jq -e 'type == "object" and has("return") and ((.return | type) == "object")' \
-    <<< "${response}" >/dev/null 2>&1
 }
 
 # qmp_gpu_pair <sock>

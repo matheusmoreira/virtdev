@@ -963,7 +963,7 @@ for signal_case in INT:130 TERM:143 HUP:129; do
     "${signal_name}-interrupted post trigger"
 done
 
-if find "${TMPDIR}" -mindepth 1 -print -quit | grep -q .; then
+if find "${TMPDIR}" -mindepth 1 -print -quit | grep . >/dev/null; then
   printf 'trigger or SSH cleanup left a temporary path behind\n' >&2
   exit 1
 fi

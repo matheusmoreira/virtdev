@@ -330,6 +330,7 @@ cleanup_partial_installation() {
   if (( !children_terminal )); then
     printf >&2 'Child termination uncertain. Preserving %s\n' "${installation_directory}"
   elif (( !install_succeeded )); then
+    # shellcheck disable=SC2034  # output name passed to mount_remove_tree
     local mount_path=''
     mount_remove_tree "${installation_directory}" mount_path || printf >&2 \
       'Could not safely clean partial installation: %s\n' "${installation_directory}"

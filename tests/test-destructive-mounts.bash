@@ -144,3 +144,4 @@ umount "${bind_target}"
 
 printf 'ok - destroy and nuke refuse nested filesystems and bind mounts\n'
 printf 'ok - descriptor removal refuses a mount introduced after its precheck\n'
+NAMESPACE

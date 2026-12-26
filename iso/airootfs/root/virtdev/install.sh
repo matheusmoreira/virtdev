@@ -199,7 +199,7 @@ sed -i 's/^#ParallelDownloads = 5$/ParallelDownloads = 5/' "${target}"/etc/pacma
 
 printf 'virtdev: pacman configured\n'
 
-if ! find "${target}"/usr/share/kbd/keymaps -name "${keymap}.map*" -print -quit 2>/dev/null | grep -q .; then
+if ! find "${target}"/usr/share/kbd/keymaps -name "${keymap}.map*" -print -quit 2>/dev/null | grep . >/dev/null; then
   printf >&2 'virtdev: keymap not found: %s, falling back to us\n' "${keymap}"
   keymap=us
   printf 'KEYMAP=%s\n' "${keymap}" > "${target}"/etc/vconsole.conf

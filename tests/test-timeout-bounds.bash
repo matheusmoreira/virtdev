@@ -54,9 +54,7 @@ fi
 
 if ssh_poll_until_ready project key 2222 unit "${huge}" \
     || lifecycle_stop_and_clean unit "${test_tmp}" "${huge}" \
-    || qmp_query_running "${test_tmp}/missing.sock" "${huge}" \
-    || qmp_wait_shutdown "${test_tmp}/missing.sock" "${huge}" unit \
-    || qmp_quit "${test_tmp}/missing.sock" "${huge}"; then
+    || qmp_query_running "${test_tmp}/missing.sock" "${huge}"; then
   printf 'a deadline library accepted an overflowing timeout\n' >&2
   exit 1
 fi

@@ -179,11 +179,13 @@ cleanup() {
   trap - EXIT
   # Unlink mandatory state before optional post-event work.
   [[ -n "${config_file}" ]] && rm -f "${config_file}"
+  # shellcheck disable=SC2154  # imported trigger state
   if (( pre_ssh_fired )); then
     export VIRTDEV_SSH_EXIT="${rc}"
     trigger_fire post-ssh || true
   elif (( trigger_system_pre_done )); then
     export VIRTDEV_SSH_EXIT="${rc}"
+    # shellcheck disable=SC2034  # output name passed to trigger_run
     local hook="${XDG_CONFIG_HOME}/virtdev/triggers/post-ssh" ignored=""
     if [[ -f "${hook}" && -x "${hook}" ]]; then
       trigger_run post-ssh "${hook}" ignored || true

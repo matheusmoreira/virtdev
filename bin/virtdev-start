@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2154  # virtdev_bin_directory provided by lib/virtdev/import
+# shellcheck disable=SC2154  # shared constants provided by lib/virtdev/import
 #
 # virtdev-start <project> [port] [--gpu]
 #
@@ -281,10 +281,6 @@ fi
 
 printf >&2 "Starting project virtual machine %s on SSH port %d...\n" "${project}" "${port}"
 
-# The QEMU argv (everything after the netexec `--` boundary) is owned by
-# lib/virtdev/qemu so it cannot drift from virtdev-maintain's copy — it is
-# the network-isolation security boundary. start's disks and sockets share
-# the per-project directory, so disk_dir and sock_dir are identical here.
 declare -a qemu_argv=()
 qemu_command qemu_argv \
     "${project_directory}" "${project_directory}" "${project}" \

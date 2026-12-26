@@ -271,7 +271,7 @@ ssh_poll_until_ready() {
   local -r ssh_poll_deadline=$(( BASH_MONOSECONDS + timeout ))
   local state remaining probe_timeout connect_timeout instance='' current status
   local -a ssh_argv=()
-  VIRTDEV_SSH_POLL_STATE=timeout
+  VIRTDEV_SSH_POLL_STATE="timeout"
   while (( BASH_MONOSECONDS < ssh_poll_deadline )); do
     status=0
     deadline_capture state "${ssh_poll_deadline}" 1 \

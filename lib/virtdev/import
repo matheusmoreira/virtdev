@@ -11,7 +11,6 @@
 # Exposes:
 #
 #   virtdev_library_directory   resolved lib/virtdev path
-#   virtdev_bin_directory       resolved command directory
 #   virtdev_libexec_directory   resolved private-helper directory
 #   virtdev_loaded_libraries    loaded-module set
 #   import()                    source named libraries once
@@ -20,9 +19,7 @@
 set -euo pipefail
 
 virtdev_library_directory="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
-# shellcheck disable=SC2034  # used by consumers (virtdev-recreate, virtdev-upgrade)
-virtdev_bin_directory="$(readlink -f "${virtdev_library_directory}/../../bin")"
-# shellcheck disable=SC2034  # used by start and maintain
+# shellcheck disable=SC2034  # private helpers used by consumers
 virtdev_libexec_directory="$(readlink -f "${virtdev_library_directory}/../../libexec/virtdev")"
 
 declare -A virtdev_loaded_libraries=([import]=1)

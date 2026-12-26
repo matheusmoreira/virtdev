@@ -187,7 +187,7 @@ fi' DEBUG
         self.assertEqual(libc.prctl(36, 1, 0, 0, 0), 0)
         fixtures = self.path/'bin'
         fixtures.mkdir()
-        for source, name in [('qemu-img-install', 'qemu-img'),
+        for source, name in [('systemctl', 'systemctl'), ('qemu-img-install', 'qemu-img'),
                              ('qemu-system-x86_64-install', 'qemu-system-x86_64')]:
             shutil.copyfile(ROOT/'tests/fixtures'/source, fixtures/name)
             (fixtures/name).chmod(0o700)
@@ -209,7 +209,7 @@ fi' DEBUG
                     with self.subTest(assignment=assignment, signal=interruption):
                         case = self.path/f'install-{assignment[:5]}-{interruption}'
                         case.mkdir()
-                        runtime = case/'store/installation'
+                        runtime = case/'store/installation-stage'
                         pid_file = case/'spawned.pid'
                         qemu_file = case/'qemu.pid'
                         for name in ('config', 'run', 'locks'):
@@ -231,7 +231,7 @@ fi' DEBUG
                                    QEMU_PID_FILE=str(qemu_file), QEMU_TERM_FILE=str(case/'qemu.term'))
                         log = (self.path/f'log-{len(self.logs)}').open('wb')
                         self.logs.append(log)
-                        installer = subprocess.Popen([str(PREFIX/'bin/virtdev-install')],
+                        installer = subprocess.Popen([str(PREFIX/'bin/virtdev-install'), 'probe'],
                                                      env=env, stdout=log, stderr=subprocess.STDOUT)
                         self.children.append(installer)
                         owned = {}

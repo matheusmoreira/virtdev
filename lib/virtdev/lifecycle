@@ -121,7 +121,7 @@ lifecycle_wait_active() {
     case "${query_status}" in
       0) ;;
       124|137)
-        VIRTDEV_LIFECYCLE_ACTIVE_STATE=timeout
+        VIRTDEV_LIFECYCLE_ACTIVE_STATE="timeout"
         return "${lifecycle_activation_timeout}"
         ;;
       *)
@@ -171,7 +171,7 @@ lifecycle_wait_ready() {
     case "${query_status}" in
       0) ;;
       124|137)
-        VIRTDEV_LIFECYCLE_ACTIVE_STATE=timeout
+        VIRTDEV_LIFECYCLE_ACTIVE_STATE="timeout"
         return "${lifecycle_qmp_unready}"
         ;;
       *)
@@ -238,7 +238,7 @@ lifecycle_confirm_terminal() {
   case "${query_status}" in
     0) ;;
     124|137)
-      VIRTDEV_LIFECYCLE_STOP_STATE=timeout
+      VIRTDEV_LIFECYCLE_STOP_STATE="timeout"
       return "${lifecycle_stop_indeterminate}"
       ;;
     *)
@@ -267,7 +267,7 @@ lifecycle_wait_terminal_until() {
     case "${query_status}" in
       0) ;;
       124|137)
-        VIRTDEV_LIFECYCLE_STOP_STATE=timeout
+        VIRTDEV_LIFECYCLE_STOP_STATE="timeout"
         return "${lifecycle_stop_timeout}"
         ;;
       *)
@@ -303,7 +303,7 @@ lifecycle_stop_and_confirm() {
   case "${submit_status}" in
     0) ;;
     124|137)
-      VIRTDEV_LIFECYCLE_STOP_STATE=timeout
+      VIRTDEV_LIFECYCLE_STOP_STATE="timeout"
       return "${lifecycle_stop_timeout}"
       ;;
     *)
