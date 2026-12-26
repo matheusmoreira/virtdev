@@ -27,6 +27,9 @@ export DESTRUCTIVE_TEST_TMP="${test_tmp}"
 unshare --user --map-root-user --mount bash -s <<'NAMESPACE'
 set -euo pipefail
 
+# The namespace maps our user to root, which has no host login directory.
+mkdir -m 0700 "${DESTRUCTIVE_TEST_TMP}/users"
+mount --bind "${DESTRUCTIVE_TEST_TMP}/users" /run/user
 test_home="${DESTRUCTIVE_TEST_TMP}/home"
 store="${test_home}/store"
 cache="${test_home}/cache"
