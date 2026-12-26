@@ -440,6 +440,23 @@ PATH="${fixture_bin}:${PATH}" "${repository}/libexec/virtdev/virtdev-rsync-ssh" 
   dev@127.0.0.1 rsync --server || status=$?
 [[ "${status}" == 124 && ! -e "${SSH_ARGV_FILE}" ]]
 
+# A relative timeout can return a successful identity check across the
+# absolute deadline. Deliver that success at the boundary deterministically.
+cat > "${fixture_bin}/timeout" <<'CHECK'
+#!/usr/bin/env bash
+set -eu
+/usr/bin/timeout "$@"
+: > "${SSH_ARGV_FILE}.checked"
+while (( BASH_MONOSECONDS < _VIRTDEV_RSYNC_DEADLINE )); do sleep 0.02; done
+CHECK
+chmod +x "${fixture_bin}/timeout"
+ssh_rsync_command ssh_command alpha "${VIRTDEV_SSH_KEY}" 2222 "$(( BASH_MONOSECONDS + 2 ))"
+status=0
+PATH="${fixture_bin}:${PATH}" "${repository}/libexec/virtdev/virtdev-rsync-ssh" \
+  dev@127.0.0.1 rsync --server || status=$?
+[[ "${status}" == 124 && -e "${SSH_ARGV_FILE}.checked" && ! -e "${SSH_ARGV_FILE}" ]]
+rm -- "${fixture_bin}/timeout"
+
 ssh_rsync_command ssh_command alpha \
   "${VIRTDEV_SSH_KEY}" 2222 "$(( BASH_MONOSECONDS + 10 ))"
 [[ "${ssh_command}" == "\"${repository}/libexec/virtdev/virtdev-rsync-ssh\"" ]]

@@ -8,6 +8,8 @@ declare -a _virtdev_rsync_ssh_argv=()
 ssh_transport_argv _virtdev_rsync_ssh_argv batch \
   "${_VIRTDEV_RSYNC_PROJECT:?}" "${_VIRTDEV_RSYNC_KEY:?}" \
   "${_VIRTDEV_RSYNC_PORT:?}" /dev/null "${_VIRTDEV_RSYNC_DEADLINE:?}"
+# Identity preparation may have consumed the last partial second.
+(( BASH_MONOSECONDS < _VIRTDEV_RSYNC_DEADLINE )) || exit 124
 unset _VIRTDEV_RSYNC_HOME _VIRTDEV_RSYNC_PROJECT \
   _VIRTDEV_RSYNC_KEY _VIRTDEV_RSYNC_PORT _VIRTDEV_RSYNC_DEADLINE
 exec "${_virtdev_rsync_ssh_argv[@]}" "$@"
