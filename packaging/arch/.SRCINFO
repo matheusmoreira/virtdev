@@ -11,6 +11,7 @@ pkgbase = virtdev-git
 	makedepends = git
 	makedepends = rust
 	makedepends = scdoc
+	depends = python>=3.11
 	depends = bash>=5.3
 	depends = qemu-img
 	depends = qemu-system-x86
@@ -19,8 +20,7 @@ pkgbase = virtdev-git
 	depends = socat
 	depends = jq
 	optdepends = archiso: installation ISO generation
-	optdepends = rsync: backup, restore and transfer
-	optdepends = python: packet inspection and dedicated GPU checks
+	optdepends = rsync: file uploads
 	provides = virtdev
 	conflicts = virtdev
 	source = virtdev-git::git+https://github.com/matheusmoreira/virtdev.git
