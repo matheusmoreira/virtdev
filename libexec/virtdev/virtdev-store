@@ -207,6 +207,9 @@ def artifacts(target):
 def finish(target, *, recovering=False):
     stage, record = artifacts(target)
     before, after = json.loads(small(record))
+    require(before != after and all(v is None or (isinstance(v, list) and len(v) == 2 and
+           all(type(n) is int and n >= 0 for n in v)) for v in (before, after)),
+           f"Invalid recovery record: {record}")
     old, new = identity(target), identity(stage)
     if old == after and new in (before, None):
         result = "committed"
@@ -323,7 +326,7 @@ def read_point(history, date):
     return record
 
 
-def inventory(history):
+def inventory(history, *, recover=True):
     # Never infer availability from a filtered list of valid-looking dates.
     if not obj(history):
         return {}
@@ -333,6 +336,7 @@ def inventory(history):
         for entry in directory(day).iterdir():
             match = re.fullmatch(r"\.([0-9]{2}-[0-9]{2}-[0-9]{2})\.pending", entry.name)
             if match:
+                require(recover, f"Pending archive change at {entry}")
                 finish(day / match[1], recovering=True)
         for entry in sorted(day.iterdir()):
             date = f"{day.name}/{entry.name}"
@@ -366,6 +370,8 @@ def chain(history, date):
     points = []
     while date:
         require(len(points) < MAX_DEPTH, f"Archive exceeds {MAX_DEPTH} images per chain")
+        check_date(date)
+        directory(history / date[:10])
         pending(history / date)
         record = read_point(history, date)
         if points:
@@ -418,6 +424,7 @@ def materialize(history, date, target, *, flatten=False, replace=False):
     require(obj(history), f"No archive for {history.name}")
     directory(history)
     check_date(date)
+    directory(history / date[:10])
     pending(target)
     exists = obj(target) is not None
     if not flatten:
@@ -483,6 +490,20 @@ def main(home, action, name, *args):
         check_project(target)
         inventory(history)
         commit(target, delete=True)
+    elif action == "nuke-check":
+        require(not obj(home / "backups") and not obj(home / "installation-stage"),
+                "Legacy snapshots or unfinished installation. Preserve the store.")
+        for path in (home / "projects").iterdir():
+            check_name(path.name)
+            require(not any(obj(entry) for entry in artifacts(path)), f"Pending VM change at {path}")
+            check_project(path)
+        for path in (home / "archives").iterdir():
+            if path.name == ".id":
+                continue
+            check_name(path.name)
+            inventory(path, recover=False)
+    elif action == "path":
+        print(directory(history))
     elif action == "list":
         for date, record in inventory(history).items():
             print(date, record["parent"] or "full", sep="\t")

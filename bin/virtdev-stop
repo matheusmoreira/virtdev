@@ -3,18 +3,7 @@
 #
 # virtdev-stop <project>
 #
-# Shuts down a project virtual machine cleanly via ACPI powerdown.
-# Falls back to systemctl stop (SIGTERM) if the monitor is unavailable
-# or the guest does not respond within a timeout.
-#
-# The QEMU monitor socket is used to send 'system_powerdown',
-# which triggers a clean ACPI shutdown in the guest.
-# It should halt gracefully since systemd sees it as a power button press.
-#
-# Requires socat.
-#
-#     pacman -S socat
-#
+# The service stop hook handles ACPI once, including stops outside this CLI.
 
 set -euo pipefail
 
@@ -55,14 +44,11 @@ case "${target_status}" in
   "${machine_target_missing}") error 3 <<<"Machine target not found: ${project}" ;;
 esac
 
-# Maintenance skips the lock so it can be stopped while maintain owns it.
-if [[ "${VIRTDEV_MACHINE_KIND}" != "${machine_kind_maintenance}" ]]; then
-  lock_acquire
-fi
+lock_acquire
+lock_machine "${project}"
 
 unit="${VIRTDEV_MACHINE_UNIT}"
 project_directory="${VIRTDEV_MACHINE_RUNTIME_DIR}"
-monitor_sock="$(runtime_monitor_sock "${project_directory}")"
 
 stop_finalize() {
   local -r finalize_deadline=$(( BASH_MONOSECONDS + VIRTDEV_STOP_TIMEOUT ))
@@ -73,11 +59,8 @@ stop_finalize() {
     2>/dev/null || query_status=$?
   (( query_status == 0 )) || qemu_exit=''
   qemu_exit="${qemu_exit:-?}"
-  # Maintain owns reset-failed because it still needs ExecMainStatus.
-  if [[ "${VIRTDEV_MACHINE_KIND}" != "${machine_kind_maintenance}" ]]; then
-    lifecycle_deadline_run "${finalize_deadline}" 1 \
-      systemctl --user reset-failed "${unit}" 2>/dev/null || true
-  fi
+  lifecycle_deadline_run "${finalize_deadline}" 1 \
+    systemctl --user reset-failed "${unit}" 2>/dev/null || true
   # Full teardown: sockets + the port running-signal (lib/virtdev/runtime).
   lifecycle_clean_unowned "${project_directory}" || cleanup_status=$?
   if (( cleanup_status != lifecycle_stop_clean )); then
@@ -91,6 +74,10 @@ MESSAGE
 }
 
 # A bounded initial probe may short-circuit only on a proven terminal unit.
+case "$(machine_active_state "${project}")" in
+  active|activating|deactivating|failed|inactive) ;;
+  *) error 6 <<<"Cannot establish the service state or ownership of ${unit}." ;;
+esac
 initial_status=0
 lifecycle_confirm_terminal "${unit}" 1 || initial_status=$?
 case "${initial_status}" in
@@ -130,49 +117,10 @@ MESSAGE
   esac
 }
 
-if ! command -v socat &>/dev/null; then
-  printf >&2 '%s\n' "$(terminal_write fg=yellow 'socat not found, falling back to SIGTERM...' reset)"
-  stop_status=0
-  lifecycle_stop_and_confirm "${unit}" "${VIRTDEV_STOP_TIMEOUT}" \
-    || stop_status=$?
-  stop_result_or_error "${stop_status}"
-  stop_finalize
-  exit 0
-fi
-
-# Prefer ACPI, then give SIGTERM one fresh bounded stop phase.
-acpi_sent=0
-acpi_deadline=$(( BASH_MONOSECONDS + VIRTDEV_STOP_TIMEOUT ))
-if [[ -S "${monitor_sock}" ]]; then
-  printf >&2 "Sending ACPI powerdown to: %s\n" "${project}"
-  acpi_status=0
-  lifecycle_deadline_run "${acpi_deadline}" 1 \
-    socat -u - UNIX-CONNECT:"${monitor_sock}" \
-    <<<'system_powerdown' &>/dev/null || acpi_status=$?
-  if (( acpi_status == 0 )); then
-    acpi_sent=1
-  else
-    printf >&2 '%s\n' "$(terminal_write fg=yellow 'Monitor send failed or timed out, falling back to SIGTERM...' reset)"
-  fi
-else
-  printf >&2 '%s\n' "$(terminal_write fg=yellow 'Monitor socket not found, falling back to SIGTERM...' reset)"
-fi
-
+machine_invocation "${project}" >/dev/null \
+  || error 6 <<<"Cannot confirm that this store owns ${unit}."
 stop_status=0
-if (( acpi_sent )); then
-  lifecycle_wait_terminal_until "${unit}" "${acpi_deadline}" \
-    || stop_status=$?
-  if (( stop_status != lifecycle_stop_clean )); then
-    printf >&2 '%s\n' "$(terminal_write fg=yellow \
-      "Guest did not reach a confirmed stop within ${VIRTDEV_STOP_TIMEOUT}s, falling back to SIGTERM..." reset)"
-    stop_status=0
-    lifecycle_stop_and_confirm "${unit}" "${VIRTDEV_STOP_TIMEOUT}" \
-      || stop_status=$?
-  fi
-else
-  lifecycle_stop_and_confirm "${unit}" "${VIRTDEV_STOP_TIMEOUT}" \
-    || stop_status=$?
-fi
+lifecycle_stop_and_confirm "${unit}" "$(( VIRTDEV_STOP_TIMEOUT * 2 + 2 ))" \
+  || stop_status=$?
 stop_result_or_error "${stop_status}"
-
 stop_finalize

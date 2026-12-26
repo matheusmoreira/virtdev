@@ -9,12 +9,13 @@ trap 'rm -rf -- "${test_tmp}"' EXIT
 fixture_bin="${test_tmp}/bin"
 virtdev_home="${test_tmp}/store"
 project_directory="${virtdev_home}/projects/probe"
-system_directory="${virtdev_home}/system"
 lock_directory="${test_tmp}/locks"
 firmware="${test_tmp}/OVMF.fd"
 output="${test_tmp}/output"
 marker="${test_tmp}/systemd-run.called"
-mkdir -p "${fixture_bin}" "${project_directory}" "${system_directory}"
+mkdir -p "${fixture_bin}" "${virtdev_home}"
+"${repository}/libexec/virtdev/virtdev-store" "${virtdev_home}" admit probe
+mkdir "${project_directory}"
 ln -s "${repository}/tests/fixtures/systemctl" "${fixture_bin}/systemctl"
 # shellcheck disable=SC2016  # expanded by the generated fixture
 printf '%s\n' \
@@ -38,12 +39,12 @@ printf '%s\n' \
   > "${fixture_bin}/loginctl"
 chmod 0755 "${fixture_bin}/loginctl"
 
-for file in system.qcow2 home.qcow2 nvram; do
-  : > "${project_directory}/${file}"
-done
+# shellcheck disable=SC1090
+source "${repository}/tests/support/store.bash"
+VIRTDEV_HOME="${virtdev_home}" fixture_identity probe
+/usr/bin/qemu-img create -q -f qcow2 "${project_directory}/home.qcow2" 8M
+echo variables > "${project_directory}/nvram"
 : > "${firmware}"
-printf '1\n' > "${system_directory}/generation"
-printf '1\n' > "${project_directory}/generation"
 printf 'ssh-host-identity=1\n' > "${project_directory}/guest-contract"
 
 project_target="${virtdev_home}/project-target"
@@ -86,55 +87,14 @@ OVMF_CODE="${firmware}" \
 NO_COLOR=1 \
   "${repository}/bin/virtdev-start" --unfiltered probe \
     >"${output}" 2>&1 || status=$?
-if (( status != 4 )) || [[ "$(< "${image_target}")" != 'external image' ]]; then
+if (( status == 0 )) || ! grep -q "regular file" "${output}" || [[ "$(< "${image_target}")" != 'external image' ]]; then
   printf 'start accepted a symlinked writable image (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2
   exit 1
 fi
 rm -f -- "${project_directory}/system.qcow2"
-: > "${project_directory}/system.qcow2"
-
-rm -f -- "${project_directory}/generation"
-status=0
-SYSTEMCTL_ACTIVE_STATE=inactive \
-SYSTEMD_RUN_MARKER="${marker}" \
-PATH="${fixture_bin}:${PATH}" \
-HOME="${test_tmp}" \
-VIRTDEV_HOME="${virtdev_home}" \
-VIRTDEV_LOCK_DIRECTORY="${lock_directory}" \
-OVMF_CODE="${firmware}" \
-NO_COLOR=1 \
-  "${repository}/bin/virtdev-start" --unfiltered probe \
-    >"${output}" 2>&1 || status=$?
-if (( status != 10 )) || grep -Fq 'virtdev-destroy' "${output}" \
-    || ! grep -Fq 'Do not destroy' "${output}"; then
-  printf 'missing-generation recovery risked project data (status %d)\n' \
-    "${status}" >&2
-  cat "${output}" >&2
-  exit 1
-fi
-
-printf '0\n' > "${project_directory}/generation"
-status=0
-SYSTEMCTL_ACTIVE_STATE=inactive \
-SYSTEMD_RUN_MARKER="${marker}" \
-PATH="${fixture_bin}:${PATH}" \
-HOME="${test_tmp}" \
-VIRTDEV_HOME="${virtdev_home}" \
-VIRTDEV_LOCK_DIRECTORY="${lock_directory}" \
-OVMF_CODE="${firmware}" \
-NO_COLOR=1 \
-  "${repository}/bin/virtdev-start" --unfiltered probe \
-    >"${output}" 2>&1 || status=$?
-if (( status != 11 )) || grep -Fq 'virtdev-destroy' "${output}" \
-    || ! grep -Fq 'virtdev-recreate --no-backup --snapshot' "${output}"; then
-  printf 'generation-mismatch recovery risked project data (status %d)\n' \
-    "${status}" >&2
-  cat "${output}" >&2
-  exit 1
-fi
-printf '1\n' > "${project_directory}/generation"
+/usr/bin/qemu-img create -q -f qcow2 "${project_directory}/system.qcow2" 8M
 
 printf '%s\n' '#!/usr/bin/bash' 'exit 42' > "${fixture_bin}/ss"
 chmod 0755 -- "${fixture_bin}/ss"
@@ -234,7 +194,7 @@ for control in "${controls[@]}"; do
 done
 
 active_sequence="${test_tmp}/active-sequence"
-printf 'inactive\ndeactivating\n' > "${active_sequence}"
+printf 'inactive\ninactive\ndeactivating\n' > "${active_sequence}"
 status=0
 SYSTEMCTL_ACTIVE_SEQUENCE_FILE="${active_sequence}" \
 SYSTEMD_RUN_MARKER="${marker}" \

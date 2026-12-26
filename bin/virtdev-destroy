@@ -5,11 +5,7 @@
 # Permanently deletes a project virtual machine and all its disk images.
 # The project must not be running.
 #
-# Requires typing the project name to confirm. The --yes flag skips
-# the prompt; it exists primarily for virtdev-recreate, which drives
-# destroy as one step in the destroy/rebuild chain. Other scripted
-# callers (bulk cleanup loops, pipelines) can use it too.
-#
+# Type the VM name to confirm, or pass --yes. Saved dates are preserved.
 # This operation is irreversible.
 #
 
@@ -18,7 +14,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate lock arguments snapshot confirm terminal project mount
+import error validate lock arguments store confirm terminal project mount
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 
@@ -39,44 +35,12 @@ fi
 
 project="${1}"
 
-validate_project_name "${project}"
-
+store_name "${project}"
 lock_acquire
-
-project_directory="${VIRTDEV_HOME}/projects/${project}"
-
+lock_machine "${project}"
 project_require_ordinary "${project}"
-
-require_project_stopped() {
-  # Transitional or unknown state is not proof that deletion is safe.
-  if ! project_is_stopped "${project}"; then
-    error 4 <<MESSAGE
-Project virtual machine is running: ${project}
-Stop it with: virtdev-stop ${project}
-MESSAGE
-  fi
-}
-
-require_project_stopped
-
-require_unmounted_project() {
-  local mount_path="" status=0
-
-  mount_find_below "$(realpath -m -- "${project_directory}")" mount_path \
-    || status=$?
-  case "${status}" in
-    0)
-      error 6 <<MESSAGE
-Mounted filesystem detected below project directory: '${mount_path}'
-Unmount it explicitly; project destruction was refused.
-MESSAGE
-      ;;
-    1) ;;
-    *) error 6 <<<'Could not inspect mount state; project destruction was refused.' ;;
-  esac
-}
-
-require_unmounted_project
+store_require_stopped "${project}"
+project_directory="${VIRTDEV_HOME}/projects/${project}"
 
 printf >&2 'This will permanently delete:\n\n'
 printf >&2 '\t%s\n' "${project_directory}"
@@ -86,14 +50,7 @@ find "${project_directory}" -type f \
       printf >&2 '\t\t%s\t%s\n' "$(du -sh "${f}" 2>/dev/null | cut -f1 || true)" "$(basename "${f}")"
     done
 
-backups_project_dir="$(snapshot_directory "${project}")"
-backup_count=0
-snapshot_count_into backup_count "${project}" \
-  || error 6 <<<'Could not completely enumerate preserved backups; destruction was refused.'
-if (( backup_count > 0 )); then
-  printf >&2 '\nBackups preserved: %d snapshot(s) at %s\n' "${backup_count}" "${backups_project_dir}"
-fi
-
+printf >&2 'Saved backup dates will be preserved.\n'
 printf >&2 '\nThis operation is irreversible.\n'
 
 if (( ! flags[yes] )); then
@@ -102,17 +59,6 @@ if (( ! flags[yes] )); then
   fi
 fi
 
-project_require_ordinary "${project}"
-require_unmounted_project
-require_project_stopped
-mount_path=''
-remove_status=0
-mount_remove_tree "${project_directory}" mount_path || remove_status=$?
-case "${remove_status}" in
-  0) ;;
-  1)
-    error 6 <<<"Mounted filesystem appeared during project destruction: '${mount_path}'"
-    ;;
-  *) error 6 <<<'Project directory changed or could not be removed safely.' ;;
-esac
-printf >&2 '%s\n' "$(terminal_write fg=green "Project destroyed: ${project}" reset)"
+store_require_stopped "${project}"
+store_run destroy "${project}"
+printf >&2 'VM destroyed: %s\n' "${project}"

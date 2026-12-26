@@ -46,10 +46,8 @@ MESSAGE
 validate_project_name_reserved() {
   local -r name="${1:-}"
   case "${name}" in
-    maintenance)
-      printf "Project name 'maintenance' is reserved by virtdev-maintain"; return 0 ;;
-    base)
-      printf "Project name 'base' is reserved for the sealed base system"; return 0 ;;
+    maintenance|base)
+      printf "Name '%s' is reserved for legacy stores" "${name}"; return 0 ;;
     firewall)
       printf "Project name 'firewall' is reserved (the host egress lockdown unit)"; return 0 ;;
   esac

@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# The exclusive store lock covers name checks, all archive operations and
+# publication. Boot and observation must not depend on archive availability.
+set -euo pipefail
+import arguments error lock machine mount project runtime validate
+
+store_run() {
+  # shellcheck disable=SC2154  # supplied by import
+  "${virtdev_libexec_directory}/virtdev-store" "${VIRTDEV_HOME}" "$@"
+}
+
+store_name() {
+  validate_project_name "$1"
+  local reason
+  if reason="$(validate_project_name_reserved "$1")"; then
+    error 2 <<<"${reason}"
+  fi
+}
+
+store_check_destination() {
+  local path
+  path="$(realpath -m -- "${VIRTDEV_HOME}/projects/$1")"
+  runtime_socket_paths_fit "${path}" \
+    || error 2 <<<"Runtime path is too long for Unix sockets: ${path}"
+}
+
+store_require_stopped() {
+  local name path mounted status
+  for name in "$@"; do
+    machine_is_stopped "${name}" \
+      || error 4 <<<"VM is running, owned by another store or in an unknown state: ${name}"
+    path="${VIRTDEV_HOME}/projects/${name}"
+    status=0
+    mount_find_below "$(realpath -m -- "${path}")" mounted || status=$?
+    (( status != 0 )) || error 6 <<<"Mounted filesystem under VM: ${mounted}"
+    (( status == 1 )) || error 6 <<<"Cannot rule out mounted filesystems under ${path}"
+  done
+}

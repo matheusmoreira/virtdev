@@ -75,7 +75,14 @@ fi
 
 if [[ " $* " == *" show "* ]]; then
   [[ -z "${SYSTEMCTL_SHOW_DELAY:-}" ]] || sleep "${SYSTEMCTL_SHOW_DELAY}"
-  if (( systemctl_wants_exec_main_status )); then
+  if [[ " $* " == *" --property=Description "* ]]; then
+    if [[ -n "${SYSTEMCTL_DESCRIPTION_FILE:-}" ]]; then
+      cat "${SYSTEMCTL_DESCRIPTION_FILE}"
+    else
+      digest="$(realpath -ze -- "${SYSTEMCTL_HOME:-${VIRTDEV_HOME}}" | sha256sum)"
+      printf '%s %s %s\n' "$3" "${digest%% *}" "${SYSTEMCTL_LAUNCH:-11111111111111111111111111111111}"
+    fi
+  elif (( systemctl_wants_exec_main_status )); then
     printf '%s\n' "${SYSTEMCTL_EXEC_MAIN_STATUS:-0}"
   elif (( systemctl_wants_main_pid )); then
     printf '%s\n' "${SYSTEMCTL_MAIN_PID:-0}"

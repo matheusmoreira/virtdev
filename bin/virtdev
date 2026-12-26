@@ -22,11 +22,15 @@ import error
 self_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
 readonly -a public_commands=(
-  backup console create destroy detach disk generation gpu inspect install iso key
-  list log maintain monitor move nuke path pid port recreate restore seal ssh
-  stale start status stop transfer upgrade wait
+  backup clone console destroy disk gpu inspect install iso key list log monitor
+  nuke path pid port restore ssh start status stop transfer wait
 )
-readonly -a private_commands=(archive-gate copy-tree exchange file-state inspect-packets net netexec publish remove-tree stop-acpi vfio)
+# Never rediscover an older, incompatible writer as a PATH extension.
+readonly -a private_commands=(
+  archive-gate copy-tree exchange file-state inspect-packets net netexec publish
+  remove-tree stop-acpi vfio store rsync-ssh
+  create detach generation maintain move recreate seal stale upgrade
+)
 
 command_in() {
   local -r needle="${1}"

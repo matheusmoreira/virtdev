@@ -35,10 +35,7 @@ case "${1}" in
     ;;
   status)
     unit="virtdev-${2}"
-    deadline_capture active "$(( BASH_MONOSECONDS + 3 ))" 1 \
-      systemctl --user show "${unit}" --property=ActiveState --value \
-      2>/dev/null || active=''
-    case "$(machine_state_from_active "${active}")" in
+    case "$(machine_state "${2}")" in
       stopped) printf 'stopped\n'; exit 0 ;;
       running)
         if pair="$(gpu_live_pair "${unit}" "${directory}")"; then

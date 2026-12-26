@@ -1,33 +1,16 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2034  # descriptor/status constants and globals are public
-# Machine targets are ordinary projects or the maintenance VM. Resolution is
-# nonterminating and separates the data root from ephemeral runtime controls.
-#
-# Public:
-#   machine_target_resolve <name>
-#   machine_target_require <name>
-#   machine_active_state|machine_state <name>
-#   machine_is_running|machine_is_stopped|machine_is_unreachable <name>
-#   machine_state_from_active <ActiveState>
-#
-# On successful resolution, VIRTDEV_MACHINE_{NAME,KIND,UNIT,DATA_DIR,RUNTIME_DIR}
-# describe the target. Functions return 2 for an invalid/reserved target and
-# machine_target_require returns 3 when an ordinary project's root is absent;
-# maintenance remains a stable target between sessions.
-
+# All VM commands use one name and one working directory.
 set -euo pipefail
 
 import validate
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 
-readonly machine_kind_project=project
-readonly machine_kind_maintenance=maintenance
 readonly machine_target_invalid=2
 readonly machine_target_missing=3
 
 VIRTDEV_MACHINE_NAME=''
-VIRTDEV_MACHINE_KIND=''
 VIRTDEV_MACHINE_UNIT=''
 VIRTDEV_MACHINE_DATA_DIR=''
 VIRTDEV_MACHINE_RUNTIME_DIR=''
@@ -35,7 +18,6 @@ VIRTDEV_MACHINE_ERROR=''
 
 machine_target_resolve() {
   VIRTDEV_MACHINE_NAME=''
-  VIRTDEV_MACHINE_KIND=''
   VIRTDEV_MACHINE_UNIT=''
   VIRTDEV_MACHINE_DATA_DIR=''
   VIRTDEV_MACHINE_RUNTIME_DIR=''
@@ -47,33 +29,19 @@ machine_target_resolve() {
   fi
 
   local -r name="${1}"
-  case "${name}" in
-    maintenance)
-      VIRTDEV_MACHINE_KIND="${machine_kind_maintenance}"
-      VIRTDEV_MACHINE_DATA_DIR="${VIRTDEV_HOME}/maintenance"
-      VIRTDEV_MACHINE_RUNTIME_DIR="${VIRTDEV_HOME}/projects/maintenance"
-      ;;
-    base|firewall)
-      VIRTDEV_MACHINE_ERROR=reserved-target
-      return "${machine_target_invalid}"
-      ;;
-    *)
-      VIRTDEV_MACHINE_KIND="${machine_kind_project}"
-      VIRTDEV_MACHINE_DATA_DIR="${VIRTDEV_HOME}/projects/${name}"
-      VIRTDEV_MACHINE_RUNTIME_DIR="${VIRTDEV_MACHINE_DATA_DIR}"
-      ;;
-  esac
+  if validate_project_name_reserved "${name}" >/dev/null; then
+    VIRTDEV_MACHINE_ERROR=reserved-target
+    return "${machine_target_invalid}"
+  fi
+  VIRTDEV_MACHINE_DATA_DIR="${VIRTDEV_HOME}/projects/${name}"
+  VIRTDEV_MACHINE_RUNTIME_DIR="${VIRTDEV_MACHINE_DATA_DIR}"
   VIRTDEV_MACHINE_NAME="${name}"
   VIRTDEV_MACHINE_UNIT="virtdev-${name}"
 }
 
 machine_target_require() {
   machine_target_resolve "$@" || return $?
-  # Maintenance is a stable machine identity even between sessions. Commands
-  # that need staging or runtime artifacts validate their concrete paths.
-  if [[ "${VIRTDEV_MACHINE_KIND}" == "${machine_kind_maintenance}" ]]; then
-    return 0
-  elif [[ -d "${VIRTDEV_MACHINE_DATA_DIR}" \
+  if [[ -d "${VIRTDEV_MACHINE_DATA_DIR}" \
       && ! -L "${VIRTDEV_MACHINE_DATA_DIR}" ]]; then
     return 0
   fi
@@ -81,10 +49,34 @@ machine_target_require() {
   return "${machine_target_missing}"
 }
 
+# A fresh launch ID in the transient unit description distinguishes two
+# runs of the same VM. Only the canonical path digest crosses into systemd.
+machine_owner() {
+  local digest
+  digest="$(realpath -ze -- "${VIRTDEV_HOME}" | sha256sum)" || return 1
+  printf 'virtdev-%s %s' "$1" "${digest%% *}"
+}
+
+machine_invocation() {
+  local description owner launch
+  owner="$(machine_owner "$1")" || return 1
+  description="$(timeout -k 1 "${2:-3}" systemctl --user show "virtdev-$1" \
+    --property=Description --value 2>/dev/null)" || return 1
+  launch="${description#"${owner} "}"
+  [[ "${description}" == "${owner} ${launch}" && "${launch}" =~ ^[a-f0-9]{32}$ ]] || return 1
+  printf '%s\n' "${launch}"
+}
+
 machine_active_state() {
-  machine_target_resolve "${1}" || return $?
-  systemctl --user show "${VIRTDEV_MACHINE_UNIT}" \
-    --property=ActiveState --value 2>/dev/null || true
+  machine_target_resolve "$1" || return $?
+  local state
+  state="$(timeout -k 1 3 systemctl --user show "${VIRTDEV_MACHINE_UNIT}" \
+    --property=ActiveState --value 2>/dev/null)" || return 0
+  case "${state}" in
+    inactive) ;;
+    *) machine_invocation "$1" >/dev/null || state=unknown ;;
+  esac
+  printf '%s\n' "${state}"
 }
 
 machine_state_from_active() {

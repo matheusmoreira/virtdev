@@ -1,39 +1,14 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2154  # machine descriptor constants provided by import
 #
-# virtdev-path <machine> [resource]
-#
-# Prints the absolute path to an existing project resource of the expected type.
-# Machine-readable: stdout contains only the path.
-#
-# Resources (default: data):
-#
-#   data        project directory (disks, nvram, port, generation)
-#   runtime     ephemeral runtime directory (same as data for projects)
-#   backups     backup snapshots directory
-#   manifest    resolved manifest file path
-#   system-image project's system disk image
-#   home-image   project's home disk image
-#
-# Special project names:
-#
-#   base        the sealed base system directory
-#   maintenance the maintenance staging directory
-#
-# Exit codes:
-#
-#   0   success
-#   3   project not found
-#   4   resource not found (manifest does not exist, etc.)
-#   5   unknown resource name
-#
-
+# virtdev-path NAME [data|runtime|backups|system-image|home-image]
+# Print one existing path, including a retained history after destroy.
 set -euo pipefail
 
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate arguments manifest machine
+import error validate arguments store
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 
@@ -54,114 +29,25 @@ fi
 project="${1}"
 resource="${2:-data}"
 
-path_require_directory() {
-  local -r path="${1}"
-  [[ -d "${path}" && ! -L "${path}" ]] \
-    || error 4 <<<"Directory resource does not exist or is unsafe: '${path}'"
-}
-
 path_require_regular_file() {
   local -r path="${1}"
   [[ -f "${path}" && ! -L "${path}" ]] \
     || error 4 <<<"File resource does not exist or is unsafe: '${path}'"
 }
 
-case "${project}" in
-  base)
-    dir=system
-    case "${resource}" in
-      data)
-        path="${VIRTDEV_HOME}/${dir}"
-        path_require_directory "${path}"
-        ;;
-      system-image)
-        path="${VIRTDEV_HOME}/${dir}/system.qcow2"
-        path_require_regular_file "${path}"
-        ;;
-      home-image)
-        path="${VIRTDEV_HOME}/${dir}/home.qcow2"
-        path_require_regular_file "${path}"
-        ;;
-      *)
-        error 5 <<<"Unknown resource for ${project}: '${resource}' (valid: data, system-image, home-image)"
-        ;;
-    esac
-    printf '%s\n' "${path}"
+store_name "${project}"
+dir="${VIRTDEV_HOME}/projects/${project}"
+case "${resource}" in
+  backups)
+    lock_acquire
+    store_run path "${project}" || error 4 <<<"Backup directory unavailable: ${project}"
     exit 0
     ;;
+  data|runtime) path="${dir}" ;;
+  system-image) path="${dir}/system.qcow2" ;;
+  home-image) path="${dir}/home.qcow2" ;;
+  *) error 5 <<<"Unknown resource: ${resource}" ;;
 esac
-
-validate_project_name "${project}"
-
-target_status=0
-machine_target_require "${project}" || target_status=$?
-case "${target_status}" in
-  "${machine_target_invalid}") error 2 <<<"Not a machine target: ${project}" ;;
-  "${machine_target_missing}") error 3 <<<"Machine target not found: ${project}" ;;
-esac
-project_directory="${VIRTDEV_MACHINE_DATA_DIR}"
-
-if [[ "${VIRTDEV_MACHINE_KIND}" == "${machine_kind_maintenance}" ]]; then
-  case "${resource}" in
-    data)
-      path="${VIRTDEV_MACHINE_DATA_DIR}"
-      path_require_directory "${path}"
-      ;;
-    runtime)
-      path="${VIRTDEV_MACHINE_RUNTIME_DIR}"
-      path_require_directory "${path}"
-      ;;
-    system-image)
-      path="${VIRTDEV_MACHINE_DATA_DIR}/system.qcow2"
-      path_require_regular_file "${path}"
-      ;;
-    home-image)
-      path="${VIRTDEV_MACHINE_DATA_DIR}/home.qcow2"
-      path_require_regular_file "${path}"
-      ;;
-    *)
-      error 5 <<<"Unknown resource for maintenance: '${resource}' (valid: data, runtime, system-image, home-image)"
-      ;;
-  esac
-  printf '%s\n' "${path}"
-  exit 0
-fi
-
-case "${resource}" in
-  data)
-    path_require_directory "${project_directory}"
-    printf '%s\n' "${project_directory}"
-    ;;
-  runtime)
-    path_require_directory "${VIRTDEV_MACHINE_RUNTIME_DIR}"
-    printf '%s\n' "${VIRTDEV_MACHINE_RUNTIME_DIR}"
-    ;;
-  backups)
-    path="${VIRTDEV_HOME}/backups/${project}"
-    path_require_directory "${path}"
-    printf '%s\n' "${path}"
-    ;;
-  manifest)
-    if ! path="$(manifest_resolve "${project}")"; then
-      error 4 <<MESSAGE
-Manifest not found. Checked:
-    ${project_directory}/manifest
-    ${XDG_CONFIG_HOME:-${HOME}/.config}/virtdev/projects/${project}/manifest
-MESSAGE
-    fi
-    printf '%s\n' "${path}"
-    ;;
-  system-image)
-    path="${project_directory}/system.qcow2"
-    path_require_regular_file "${path}"
-    printf '%s\n' "${path}"
-    ;;
-  home-image)
-    path="${project_directory}/home.qcow2"
-    path_require_regular_file "${path}"
-    printf '%s\n' "${path}"
-    ;;
-  *)
-    error 5 <<<"Unknown resource: '${resource}' (valid: data, runtime, backups, manifest, system-image, home-image)"
-    ;;
-esac
+project_require_ordinary "${project}"
+if [[ "${path}" != "${dir}" ]]; then path_require_regular_file "${path}"; fi
+realpath -e -- "${path}"

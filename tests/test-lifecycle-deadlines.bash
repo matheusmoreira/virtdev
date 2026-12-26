@@ -99,12 +99,12 @@ NO_COLOR=1 \
   timeout 6 "${repository}/bin/virtdev-stop" -- probe \
   > "${test_tmp}/stop.output" 2>&1 || status=$?
 elapsed=$(( BASH_MONOSECONDS - started ))
-if (( status != 0 || elapsed > 5 )) || [[ ! -e "${socat_marker}" \
+if (( status != 0 || elapsed > 5 )) || [[ -e "${socat_marker}" \
       || ! -e "${stop_file}" || "$(< "${state_file}")" != inactive ]]; then
-  printf 'hanging ACPI send did not reach bounded SIGTERM fallback (status %d, %ds)\n' \
+  printf 'stop sent a second ACPI command or missed its deadline (status %d, %ds)\n' \
     "${status}" "${elapsed}" >&2
   cat "${test_tmp}/stop.output" >&2
   exit 1
 fi
 
-printf 'ok - lifecycle probes, filtering proof, stop submission, and ACPI send are deadline-bounded\n'
+printf 'ok - lifecycle probes, filtering proof, and stop submission are deadline-bounded\n'

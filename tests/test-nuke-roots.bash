@@ -38,28 +38,10 @@ printf 'delete data\n' > "${test_home}/storage/virtdev/sentinel"
 printf 'delete cache\n' > "${test_home}/canonical-cache/sentinel"
 ln -s storage "${test_home}/storage-alias"
 
-state_sequence="${test_tmp}/maintenance.sequence"
-printf 'inactive\nactive\n' > "${state_sequence}"
-status=0
-printf 'nuke\n' | HOME="${test_home}" \
-  VIRTDEV_HOME="${test_home}/storage-alias/virtdev" \
-  VIRTDEV_CACHE="${test_home}/canonical-cache" \
-  NO_COLOR=1 \
-  PATH="${repository}/tests/fixtures:${PATH}" \
-  SYSTEMCTL_ACTIVE_SEQUENCE_FILE="${state_sequence}" \
-  "${repository}/bin/virtdev-nuke" >"${output}" 2>&1 || status=$?
-if (( status != 4 )) \
-    || [[ ! -f "${test_home}/storage/virtdev/sentinel" \
-      || ! -f "${test_home}/canonical-cache/sentinel" ]]; then
-  printf 'nuke ignored maintenance state changed after confirmation (status %d)\n' \
-    "${status}" >&2
-  cat "${output}" >&2
-  exit 1
-fi
-
+"${repository}/libexec/virtdev/virtdev-store" "${test_home}/storage/virtdev" admit probe
 project_directory="${test_home}/storage/virtdev/projects/probe"
 mkdir -p "${project_directory}"
-printf 'project data\n' > "${project_directory}/sentinel"
+printf 'project data\n' > "${project_directory}/nvram"
 destroy_sequence="${test_tmp}/destroy.sequence"
 printf 'inactive\nactive\n' > "${destroy_sequence}"
 status=0
@@ -71,7 +53,7 @@ printf 'probe\n' | HOME="${test_home}" \
   SYSTEMCTL_ACTIVE_SEQUENCE_FILE="${destroy_sequence}" \
   "${repository}/bin/virtdev-destroy" probe >"${output}" 2>&1 \
   || status=$?
-if (( status != 4 )) || [[ ! -f "${project_directory}/sentinel" ]]; then
+if (( status != 4 )) || [[ ! -f "${project_directory}/nvram" ]]; then
   printf 'destroy ignored project state changed after confirmation (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2
@@ -89,7 +71,7 @@ printf 'nuke\n' | HOME="${test_home}" \
   SYSTEMCTL_LIST_UNITS_FILE="${orphan_units}" \
   SYSTEMCTL_ACTIVE_STATE=inactive \
   "${repository}/bin/virtdev-nuke" >"${output}" 2>&1 || status=$?
-if (( status != 4 )) || [[ ! -f "${project_directory}/sentinel" ]]; then
+if (( status != 4 )) || [[ ! -f "${project_directory}/nvram" ]]; then
   printf 'nuke ignored a live unit without a project directory (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2
@@ -97,7 +79,7 @@ if (( status != 4 )) || [[ ! -f "${project_directory}/sentinel" ]]; then
 fi
 
 project_sequence="${test_tmp}/project.sequence"
-printf 'inactive\ninactive\ninactive\nactive\n' > "${project_sequence}"
+printf 'inactive\nactive\n' > "${project_sequence}"
 status=0
 printf 'nuke\n' | HOME="${test_home}" \
   VIRTDEV_HOME="${test_home}/storage-alias/virtdev" \
@@ -106,7 +88,7 @@ printf 'nuke\n' | HOME="${test_home}" \
   PATH="${repository}/tests/fixtures:${PATH}" \
   SYSTEMCTL_ACTIVE_SEQUENCE_FILE="${project_sequence}" \
   "${repository}/bin/virtdev-nuke" >"${output}" 2>&1 || status=$?
-if (( status != 4 )) || [[ ! -f "${project_directory}/sentinel" ]]; then
+if (( status != 4 )) || [[ ! -f "${project_directory}/nvram" ]]; then
   printf 'nuke ignored project state changed after confirmation (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2

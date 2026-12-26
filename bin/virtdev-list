@@ -10,10 +10,6 @@
 #   PORT      Host-side SSH forwarding port
 #   STATUS    running | running-offline | stopped | starting | stopping | unknown
 #   ZONE      Launch zone, OFFLINE when the backend is unavailable, or - if stopped.
-#   GENERATION  Base generation the project was created against,
-#               or 'detached' for standalone projects
-#
-
 set -euo pipefail
 
 # shellcheck disable=SC1090,SC1091
@@ -51,78 +47,33 @@ fi
 # escapes in the machine-readable output.
 terminal_init "" 1
 
-system_generation_file="${VIRTDEV_HOME}/system/generation"
-if [[ -s "${system_generation_file}" ]]; then
-  base_generation="$(generation_read_base_lenient "${system_generation_file}")"
-else
-  base_generation='-'
-  printf >&2 'warning: base system generation file missing: %s\n' "${system_generation_file}"
-fi
-
 max_name=7
 for project in "${projects[@]}"; do
   (( ${#project} > max_name )) && max_name=${#project}
 done
 (( max_name += 2 ))
 
-printf "%-${max_name}s %-5s %-15s %-10s %s\n" 'PROJECT' 'PORT' 'STATUS' 'ZONE' 'GENERATION'
-printf "%-${max_name}s %-5s %-15s %-10s %s\n" '-------' '----' '------' '----' '----------'
+printf "%-${max_name}s %-5s %-15s %s\\n" 'PROJECT' 'PORT' 'STATUS' 'ZONE'
+printf "%-${max_name}s %-5s %-15s %s\\n" '-------' '----' '------' '----'
 
 declare -A project_states=()
 project_load_state project_states "${projects[@]}"
 
 for project in "${projects[@]}"; do
-  project_directory="${VIRTDEV_HOME}/projects/${project}"
-  generation_file="${project_directory}/generation"
 
   status="${project_states[${project}]}"
   port='-'
   zone='-'
   case "${status}" in
     running)
-      status_color='fg=green'
-      port="$(port_read_lenient "${project}")"
       zone="$(network_zone_of_unit "virtdev-${project}.service")"
-      if ! runtime_network_ready "${project_directory}"; then
+      if ! port="$(port_live "${project}")"; then
+        port="-"
         status=running-offline
-        status_color='fg=yellow'
         zone=OFFLINE
       fi
       ;;
-    stopped) status_color='fg=red' ;;
-    *)       status_color='fg=yellow' ;;
   esac
 
-  if [[ -s "${generation_file}" ]]; then
-    generation="$(generation_read_project_lenient "${generation_file}")"
-  else
-    generation='-'
-  fi
-  generation_color=''
-  if [[ "${generation}" == '<corrupt>' ]]; then
-    generation_color='fg=red'
-  elif [[ "${generation}" == "detached" ]]; then
-    generation_color='fg=yellow'
-  elif [[ "${generation}" != '-' && "${base_generation}" != '-' \
-          && "${base_generation}" != '<corrupt>' \
-          && "${generation}" != "${base_generation}" ]]; then
-    generation_color='fg=red'
-  fi
-
-  colored_status="$(terminal_write "${status_color}" "${status}" reset)"
-  if [[ -n "${generation_color}" ]]; then
-    colored_generation="$(terminal_write "${generation_color}" "${generation}" reset)"
-  else
-    colored_generation="${generation}"
-  fi
-
-  printf "%-${max_name}s %-5s %s%-*s %-10s %s\n" \
-    "${project}" "${port}" \
-    "${colored_status}" $(( 15 - ${#status} )) "" \
-    "${zone}" \
-    "${colored_generation}"
+  printf "%-${max_name}s %-5s %-15s %s\n" "${project}" "${port}" "${status}" "${zone}"
 done
-
-if [[ "${base_generation}" != '-' ]]; then
-  printf >&2 '\nBase generation: %s\n' "${base_generation}"
-fi

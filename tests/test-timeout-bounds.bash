@@ -25,7 +25,7 @@ for value in 0 01 86401 -1 +1 999999999999999999999999999999999999; do
 done
 
 huge=999999999999999999999999999999999999
-for command in start stop wait maintain; do
+for command in start stop wait; do
   variable=VIRTDEV_WAIT_TIMEOUT
   [[ "${command}" == start || "${command}" == stop ]] \
     && variable=VIRTDEV_STOP_TIMEOUT

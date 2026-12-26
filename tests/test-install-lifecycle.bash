@@ -16,10 +16,11 @@ trap cleanup EXIT
 
 fixture_bin="${test_tmp}/bin"
 mkdir -p "${fixture_bin}"
-cp "${repository}/tests/fixtures/qemu-img-install" "${fixture_bin}/qemu-img"
+cp "${repository}/tests/fixtures/systemctl" "${fixture_bin}/systemctl"
+export VIRTDEV_HOME_DISK_SIZE=8M VIRTDEV_SYSTEM_DISK_SIZE=8M
 cp "${repository}/tests/fixtures/qemu-system-x86_64-install" \
   "${fixture_bin}/qemu-system-x86_64"
-chmod +x "${fixture_bin}/qemu-img" "${fixture_bin}/qemu-system-x86_64"
+chmod +x "${fixture_bin}/qemu-system-x86_64"
 
 ssh_key="${test_tmp}/id"
 ssh-keygen -q -t ed25519 -N '' -C '' -f "${ssh_key}"
@@ -29,7 +30,7 @@ ovmf_code="${test_tmp}/OVMF_CODE.fd"
 ovmf_vars="${test_tmp}/OVMF_VARS.fd"
 : > "${iso}"
 : > "${ovmf_code}"
-: > "${ovmf_vars}"
+echo vars > "${ovmf_vars}"
 
 run_installer() {
   local -r virtdev_home="${1}" mode="${2}" progress="${3}" \
@@ -50,7 +51,7 @@ run_installer() {
     QEMU_EXIT_STATUS="${qemu_status}" \
     QEMU_PID_FILE="${pid_file}" \
     QEMU_TERM_FILE="${term_file}" \
-    "${repository}/bin/virtdev-install" >"${output}" 2>&1
+    "${repository}/bin/virtdev-install" probe >"${output}" 2>&1
 }
 
 stuck_home="${test_tmp}/stuck-home"
@@ -75,7 +76,7 @@ if kill -0 "$(< "${stuck_pid}")" 2>/dev/null; then
   printf 'installer left QEMU alive after timeout cleanup\n' >&2
   exit 1
 fi
-if [[ -e "${stuck_home}/installation" ]]; then
+if [[ -e "${stuck_home}/installation-stage" ]]; then
   printf 'installer removed paths before child death or retained dead-child staging\n' >&2
   exit 1
 fi
@@ -101,7 +102,7 @@ env --default-signal=TERM \
   QEMU_PROGRESS_FILE=/dev/null \
   QEMU_PID_FILE="${late_pid}" \
   QEMU_TERM_FILE="${late_term}" \
-  "${repository}/bin/virtdev-install" >"${late_output}" 2>&1 &
+  "${repository}/bin/virtdev-install" late >"${late_output}" 2>&1 &
 installer_pid=$!
 
 for (( attempt = 0; attempt < 100; attempt++ )); do
@@ -119,7 +120,7 @@ status=0
 wait "${installer_pid}" || status=$?
 installer_pid=''
 if (( status != 143 )) || kill -0 "$(< "${late_pid}")" 2>/dev/null \
-    || [[ -e "${late_home}/installation" ]]; then
+    || [[ -e "${late_home}/installation-stage" ]]; then
   printf 'late TERM interrupted installer cleanup (status %d)\n' \
     "${status}" >&2
   cat "${late_output}" >&2
@@ -133,7 +134,7 @@ run_installer "${legacy_home}" progress "${test_tmp}/legacy.progress" 0 \
   "${test_tmp}/legacy.pid" "${test_tmp}/legacy.term" "${output}" || status=$?
 if (( status != 10 )) \
     || ! grep -Fq 'installer did not advertise ssh-host-identity=1' "${output}" \
-    || [[ -e "${legacy_home}/installation" ]]; then
+    || [[ -e "${legacy_home}/installation-stage" ]]; then
   printf 'installer accepted a guest without the current SSH contract\n' >&2
   cat "${output}" >&2
   exit 1
@@ -156,7 +157,7 @@ if ! grep -Fq 'supervisor exit status 42' "${output}"; then
   cat "${output}" >&2
   exit 1
 fi
-if [[ -e "${failed_home}/installation" ]]; then
+if [[ -e "${failed_home}/installation-stage" ]]; then
   printf 'failed clean-termination check preserved an accepted installation\n' >&2
   exit 1
 fi
@@ -165,21 +166,22 @@ success_home="${test_tmp}/success-home"
 run_installer "${success_home}" progress "${test_tmp}/complete.progress" 0 \
   "${test_tmp}/success.pid" "${test_tmp}/success.term" "${output}"
 
-if [[ ! -d "${success_home}/installation" \
-      || ! -f "${success_home}/installation/system.qcow2" ]]; then
-  printf 'cleanly completed installation was not preserved for sealing\n' >&2
+if [[ -e "${success_home}/installation-stage" \
+      || ! -s "${success_home}/projects/probe/ssh-host/host_key" \
+      || ! -f "${success_home}/projects/probe/system.qcow2" ]]; then
+  printf 'cleanly completed installation was not published as a VM\n' >&2
   cat "${output}" >&2
   exit 1
 fi
-if [[ -e "${success_home}/installation/install.sock" \
-      || -e "${success_home}/installation/progress.fifo" \
-      || -e "${success_home}/installation/ssh_key.pub" ]]; then
+if [[ -e "${success_home}/projects/probe/install.sock" \
+      || -e "${success_home}/projects/probe/progress.fifo" \
+      || -e "${success_home}/projects/probe/ssh_key.pub" ]]; then
   printf 'successful installation retained progress controls\n' >&2
   exit 1
 fi
-if [[ "$(< "${success_home}/installation/guest-contract")" \
+if [[ "$(< "${success_home}/projects/probe/guest-contract")" \
       != ssh-host-identity=1 \
-      || "$(stat -c '%a' "${success_home}/installation/guest-contract")" \
+      || "$(stat -c '%a' "${success_home}/projects/probe/guest-contract")" \
         != 444 ]]; then
   printf 'successful installation did not preserve its proven guest contract\n' >&2
   exit 1
@@ -200,7 +202,7 @@ special_argv_file="${test_tmp}/special.argv"
 mkdir -p "${special_root}"
 for input in "${special_iso}" "${special_ovmf_code}" "${special_ovmf_vars}" \
              "${special_packages}" "${special_script}" "${special_inventory}"; do
-  : > "${input}"
+  echo input > "${input}"
 done
 ssh-keygen -q -t ed25519 -N '' -C '' -f "${special_ssh_key}"
 
@@ -227,7 +229,7 @@ PATH="${fixture_bin}:${PATH}" \
   QEMU_PID_FILE="${test_tmp}/special.pid" \
   QEMU_TERM_FILE="${test_tmp}/special.term" \
   QEMU_ARGV_FILE="${special_argv_file}" \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
 if (( status != 10 )); then
   printf 'expected special-path socket timeout exit 10, got %d\n' "${status}" >&2
   cat "${output}" >&2
@@ -257,20 +259,20 @@ encoded_cache="${special_encoded_root}/cache"
 assert_install_pair -drive \
   "if=pflash,format=raw,readonly=on,file=${special_encoded_root}/OVMF_CODE.fd"
 assert_install_pair -drive \
-  "if=pflash,format=raw,file=${encoded_home}/installation/nvram"
+  "if=pflash,format=raw,file=${encoded_home}/installation-stage/nvram"
 assert_install_pair -drive \
-  "file=${encoded_home}/installation/system.qcow2,if=virtio,format=qcow2"
+  "file=${encoded_home}/installation-stage/system.qcow2,if=virtio,format=qcow2"
 assert_install_pair -drive \
-  "file=${encoded_home}/installation/home.qcow2,if=virtio,format=qcow2"
+  "file=${encoded_home}/installation-stage/home.qcow2,if=virtio,format=qcow2"
 assert_install_pair -cdrom "${special_iso}"
 assert_install_pair -serial \
-  "unix:${encoded_home}/installation/console.sock,server=on,wait=off"
+  "unix:${encoded_home}/installation-stage/console.sock,server=on,wait=off"
 assert_install_pair -chardev \
-  "socket,path=${encoded_home}/installation/install.sock,server=on,wait=off,id=install_ch"
+  "socket,path=${encoded_home}/installation-stage/install.sock,server=on,wait=off,id=install_ch"
 assert_install_pair -virtfs \
   "local,path=${encoded_cache}/pacman,mount_tag=pacman_cache,security_model=mapped-xattr"
 assert_install_pair -fw_cfg \
-  "name=opt/virtdev/ssh_key,file=${encoded_home}/installation/ssh_key.pub"
+  "name=opt/virtdev/ssh_key,file=${encoded_home}/installation-stage/ssh_key.pub"
 assert_install_pair -fw_cfg 'name=opt/virtdev/timezone,string=tz,,a,,,,b=c d\e'
 assert_install_pair -fw_cfg 'name=opt/virtdev/locale,string=locale,,a,,,,b=c d\e'
 assert_install_pair -fw_cfg 'name=opt/virtdev/keymap,string=keymap,,a,,,,b=c d\e'

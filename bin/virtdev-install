@@ -3,19 +3,17 @@
 #
 # virtdev-install [--timezone tz] [--locale locale] [--keymap keymap]
 #                 [--dns ip] [--packages path] [--script path]
-#                 [--inventory path] [iso]
+#                 [--inventory path] <name>
 #
 # Boots the virtdev ISO in a temporary QEMU process to install
-# the base system into fresh qcow2 disks. Does not daemonize.
+# a standalone VM into fresh qcow2 disks. Does not daemonize.
 # Progress is reported via a virtio-serial channel and displayed
 # as structured status messages. The serial console is available
 # for debugging via the console socket.
 #
 # If no ISO path is given, defaults to the ISO produced by virtdev-iso.
 #
-# Resulting disk images are placed in ${VIRTDEV_HOME}/installation.
-# Use virtdev-seal to promote them to sealed base system images
-# from which project virtual machines may be derived.
+# A successful installation publishes one stopped VM.
 #
 # Exit codes:
 #
@@ -24,7 +22,6 @@
 #   4   OVMF_CODE not found
 #   5   OVMF_VARS not found
 #   6   installation directory already exists
-#   7   sealed base system already present
 #   8   SSH public key not found
 #   9   socat not found
 #  10   installation failed
@@ -65,14 +62,15 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error lock arguments terminal ssh ip integer qemu mount runtime
+import error lock arguments terminal ssh ip integer qemu mount runtime store
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_CACHE:="${XDG_CACHE_HOME:-${HOME}/.cache}/virtdev"}"
 : "${VIRTDEV_ISO:="${VIRTDEV_CACHE}/virtdev.iso"}"
 : "${VIRTDEV_SSH_KEY:="${VIRTDEV_HOME}/ssh/id"}"
 
-host_timezone="$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||')"
+host_timezone="$(readlink /etc/localtime 2>/dev/null || true)"
+host_timezone="${host_timezone##*/zoneinfo/}"
 : "${VIRTDEV_TIMEZONE:="${host_timezone:-UTC}"}"
 
 host_locale="$(sed -n 's/^LANG=//p' /etc/locale.conf 2>/dev/null || true)"
@@ -117,7 +115,7 @@ declare -A spec_placeholders=([timezone]=tz [locale]=locale [keymap]=keymap
                               [dns]=ip [packages]=path [script]=path
                               [inventory]=path)
 # shellcheck disable=SC2034
-declare -a spec_positionals=("iso?")
+declare -a spec_positionals=(name)
 # shellcheck disable=SC2034
 declare -A flags=([dns]="${VIRTDEV_INSTALL_DNS}")
 declare -a positional=()
@@ -132,13 +130,9 @@ VIRTDEV_INSTALL_DNS="${flags[dns]}"
 [[ -n "${flags[script]:-}" ]]    && VIRTDEV_SCRIPT="${flags[script]}"
 [[ -n "${flags[inventory]:-}" ]] && VIRTDEV_INVENTORY="${flags[inventory]}"
 
-if [[ $# -gt 1 ]]; then
-  error 64 <<<"$(arguments_usage spec)"
-fi
-
-if [[ $# -eq 1 ]]; then
-  VIRTDEV_ISO="${1}"
-fi
+project="$1"
+store_name "${project}"
+store_check_destination "${project}"
 
 if ! ip_literal_is_valid "${VIRTDEV_INSTALL_DNS}"; then
   error 15 <<<"Invalid DNS address: '${VIRTDEV_INSTALL_DNS}' (expected an IPv4 or IPv6 literal)"
@@ -158,6 +152,8 @@ if [[ -n "${VIRTDEV_INVENTORY:-}" && \
 fi
 
 lock_acquire
+lock_machine "${project}"
+store_require_stopped "${project}"
 
 if ! command -v socat &>/dev/null; then
   error 9 <<<'socat not found, install socat'
@@ -196,35 +192,21 @@ if [[ ! -f "${OVMF_VARS}" ]]; then
   error 5 <<<"OVMF_VARS not found: '${OVMF_VARS}'"
 fi
 
-installation_directory="${VIRTDEV_HOME}"/installation
-
-if [[ -d "${installation_directory}" ]]; then
-  error 6 <<MESSAGE
-Installation directory already exists: '${installation_directory}'
-Use virtdev-seal to seal the installation, or remove it manually to reinstall.
-MESSAGE
+pacman_cache="${VIRTDEV_CACHE}/pacman"
+mkdir -p "${pacman_cache}"
+store_run admit "${project}"
+installation_directory="${VIRTDEV_HOME}/installation-stage"
+if [[ -e "${installation_directory}" || -L "${installation_directory}" ]]; then
+  error 6 <<<"Unfinished installation. Check for live children and inspect: ${installation_directory}"
 fi
-
-system_directory="${VIRTDEV_HOME}"/system
-
-if [[ -d "${system_directory}" ]]; then
-  error 7 <<MESSAGE
-Sealed base system images already present: '${system_directory}'
-Remove the system directory manually to reinstall.
-MESSAGE
-fi
-
 runtime_socket_paths_fit "${installation_directory}" \
   || error 6 <<<"Installation runtime path is too long for Unix sockets. Use a shorter VIRTDEV_HOME."
-(umask 077; mkdir -p "${installation_directory}")
+(umask 077; mkdir "${installation_directory}")
 
 install_sock="${installation_directory}"/install.sock
 console_sock="${installation_directory}"/console.sock
 install_progress="${installation_directory}"/progress.log
 install_ssh_key="${installation_directory}"/ssh_key.pub
-
-pacman_cache="${VIRTDEV_CACHE}/pacman"
-mkdir -p "${pacman_cache}"
 
 install_succeeded=0
 qemu_pid=''
@@ -342,28 +324,15 @@ cleanup_partial_installation() {
     qemu_pid=''
   fi
 
-  if ! runtime_network_terminal "${installation_directory}"; then
+  if (( !install_succeeded )) && ! runtime_network_terminal "${installation_directory}"; then
     children_terminal=0
   fi
-  if (( children_terminal )); then
-    if ! (( install_succeeded )); then
-      local mount_path="" remove_status=0
-      mount_remove_tree "${installation_directory}" mount_path \
-        || remove_status=$?
-      case "${remove_status}" in
-        0) ;;
-        1) printf >&2 'warning: preserving partial installation with mounted subtree: %s\n' "${mount_path}" ;;
-        2) printf >&2 'warning: preserving partial installation because cleanup safety is indeterminate: %s\n' "${installation_directory}" ;;
-        *) printf >&2 'warning: could not remove partial installation safely: %s\n' "${installation_directory}" ;;
-      esac
-    else
-      rm -f -- "${install_sock:-}" "${console_sock:-}" \
-        "${install_progress:-}" "${progress_fifo:-}" "${install_ssh_key:-}"
-      runtime_clean "${installation_directory}" || true
-    fi
-  else
-    printf >&2 'warning: preserving installation state because child termination is indeterminate: %s\n' \
-      "${installation_directory}"
+  if (( !children_terminal )); then
+    printf >&2 'Child termination uncertain. Preserving %s\n' "${installation_directory}"
+  elif (( !install_succeeded )); then
+    local mount_path=''
+    mount_remove_tree "${installation_directory}" mount_path || printf >&2 \
+      'Could not safely clean partial installation: %s\n' "${installation_directory}"
   fi
 
   trap - HUP INT TERM
@@ -626,25 +595,13 @@ Cleanup preserves its files if any child may still be using them.
 MESSAGE
   fi
 
-  guest_contract="${installation_directory}/${ssh_guest_contract_name}"
-  guest_contract_temporary="${guest_contract}.tmp"
-  if [[ -e "${guest_contract}" || -L "${guest_contract}" \
-        || -e "${guest_contract_temporary}" || -L "${guest_contract_temporary}" ]] \
-      || ! (umask 077; printf '%s\n' "${ssh_guest_contract_value}" \
-        > "${guest_contract_temporary}") \
-      || ! chmod 0444 "${guest_contract_temporary}" \
-      || ! sync -f "${guest_contract_temporary}" \
-      || ! mv -T -- "${guest_contract_temporary}" "${guest_contract}" \
-      || ! sync -f "${installation_directory}" \
-      || ! ssh_guest_contract_valid "${installation_directory}"; then
-    error 10 <<MESSAGE
-Could not durably record the guest SSH transport contract.
-The installation will be discarded rather than sealed without compatibility proof.
-MESSAGE
-  fi
+  rm -f -- "${install_sock}" "${console_sock}" "${install_progress}" "${install_ssh_key}"
+  runtime_clean "${installation_directory}"
+  printf '%s\n' "${ssh_guest_contract_value}" > "${installation_directory}/${ssh_guest_contract_name}"
+  chmod 0444 "${installation_directory}/${ssh_guest_contract_name}"
   install_succeeded=1
-  printf >&2 '\n%s\n' "$(terminal_write fg=green 'Installer finished.' reset)"
-  printf >&2 'Run virtdev-seal to seal the base system images.\n'
+  store_run install "${project}"
+  printf >&2 'Installed %s. Start it with virtdev start %s.\n' "${project}" "${project}"
 elif child_is_active "${qemu_pid}"; then
   printf >&2 '\n%s\n' "$(terminal_write fg=red 'Installation did not complete successfully.' reset)"
   printf >&2 'Attach to the console for debugging:\n'

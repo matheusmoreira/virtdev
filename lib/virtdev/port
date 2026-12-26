@@ -18,7 +18,7 @@
 #
 set -euo pipefail
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
-import error
+import error machine runtime
 
 readonly port_corrupt_exit_code=81
 readonly port_missing_exit_code=87
@@ -111,4 +111,22 @@ port_in_use() {
     fi
   done <<< "${output}"
   return 0
+}
+
+# A published port and an independently live, matching backend are both
+# necessary. The publication is withheld until all startup checks finish.
+port_live() {
+  local value
+  value="$(_port_value_or_status "$1")" || return 1
+  [[ -z "${2:-}" || "${2}" == "${value}" ]] || return 1
+  runtime_network_ready "${VIRTDEV_HOME}/projects/$1" "${value}" || return 1
+  printf '%s\n' "${value}"
+}
+
+port_require_live() {
+  local value
+  machine_is_running "$2" || error 4 <<<"VM is not running in this store: $2"
+  port_require value "$2"
+  port_live "$2" "${value}" >/dev/null || error 87 <<<"SSH backend is offline: $2"
+  printf -v "$1" '%s' "${value}"
 }

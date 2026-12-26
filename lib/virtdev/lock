@@ -3,7 +3,6 @@
 # lock library: fail-fast store, cache, and transfer-target serialization.
 # Public:
 #   lock_acquire                  store lock, ordinary diagnostic
-#   lock_acquire_for_maintain     store lock, maintenance diagnostic
 #   lock_acquire_cache            cache/ISO lock
 #   lock_acquire_transfer_target  one canonical host transfer target
 #   lock_store_path               print the stable store lock path
@@ -24,7 +23,6 @@ import error
 readonly lock_contention_exit_code=75
 readonly lock_setup_exit_code=76
 readonly lock_pid_record_max_bytes=11
-readonly lock_cmdline_max_bytes=512
 
 lock_configured_directory() {
   local directory
@@ -143,36 +141,10 @@ lock_read_holder_pid() {
   printf '%s\n' "${pid}"
 }
 
-lock_holder_cmdline() {
-  local -r pid="${1}"
-  [[ -r "/proc/${pid}/cmdline" ]] || return 1
-  LC_ALL=C head -c "${lock_cmdline_max_bytes}" -- "/proc/${pid}/cmdline" \
-    2>/dev/null | tr '\0' ' '
-}
-
 lock_die() {
-  local -r flavor="${1}" lock_file="${2}"
-  local pid="" cmdline=""
+  local -r lock_file="${1}"
+  local pid
   pid="$(lock_read_holder_pid "${lock_file}" 2>/dev/null || true)"
-  if [[ -n "${pid}" ]]; then
-    cmdline="$(lock_holder_cmdline "${pid}" 2>/dev/null || true)"
-  fi
-
-  if [[ "${cmdline}" == *virtdev-maintain* ]]; then
-    if [[ "${flavor}" == maintain ]]; then
-      error "${lock_contention_exit_code}" <<MESSAGE
-Another virtdev-maintain is already running (PID ${pid}).
-Wait for it to finish or inspect its virtual machine:
-    systemctl --user status virtdev-maintenance
-MESSAGE
-    fi
-    error "${lock_contention_exit_code}" <<MESSAGE
-Base system maintenance is in progress (virtdev-maintain, PID ${pid}).
-Wait for it to finish or inspect its virtual machine:
-    systemctl --user status virtdev-maintenance
-MESSAGE
-  fi
-
   error "${lock_contention_exit_code}" <<MESSAGE
 Another virtdev operation is in progress.
 Lock file: ${lock_file}
@@ -181,11 +153,11 @@ MESSAGE
 }
 
 lock_open_external_store() {
-  local -r flavor="${1}" lock_file="${2}"
+  local -r lock_file="${1}"
 
   if [[ "${VIRTDEV_STORE_LOCK_PATH:-}" == "${lock_file}" ]] \
       && lock_fd_matches 9 "${lock_file}"; then
-    flock -n 9 || lock_die "${flavor}" "${lock_file}"
+    flock -n 9 || lock_die "${lock_file}"
     return 0
   fi
 
@@ -194,20 +166,19 @@ lock_open_external_store() {
   if ! exec 9>>"${lock_file}"; then
     lock_setup_die "Cannot open lock file: '${lock_file}'"
   fi
-  flock -n 9 || lock_die "${flavor}" "${lock_file}"
+  flock -n 9 || lock_die "${lock_file}"
   printf '%d\n' "${BASHPID}" > "${lock_file}"
   export VIRTDEV_STORE_LOCK_PATH="${lock_file}"
 }
 
 lock_open_legacy_store() {
-  local -r flavor="${1}"
   local lock_file
   lock_file="$(realpath -m -- "${VIRTDEV_HOME}/lock")" \
     || lock_setup_die "Cannot resolve legacy lock path under '${VIRTDEV_HOME}'"
 
   if [[ "${VIRTDEV_LEGACY_LOCK_PATH:-}" == "${lock_file}" ]] \
       && lock_fd_matches 7 "${lock_file}"; then
-    flock -n 7 || lock_die "${flavor}" "${lock_file}"
+    flock -n 7 || lock_die "${lock_file}"
     return 0
   fi
 
@@ -220,26 +191,17 @@ lock_open_legacy_store() {
   if ! exec 7>>"${lock_file}"; then
     lock_setup_die "Cannot open lock file: '${lock_file}'"
   fi
-  flock -n 7 || lock_die "${flavor}" "${lock_file}"
+  flock -n 7 || lock_die "${lock_file}"
   printf '%d\n' "${BASHPID}" > "${lock_file}"
   export VIRTDEV_LEGACY_LOCK_PATH="${lock_file}"
 }
 
-lock_acquire_store() {
-  local -r flavor="${1}"
+lock_acquire() {
   local lock_file
   lock_file="$(lock_store_path)" \
     || lock_setup_die "Cannot derive a lock identity for '${VIRTDEV_HOME}'"
-  lock_open_external_store "${flavor}" "${lock_file}"
-  lock_open_legacy_store "${flavor}"
-}
-
-lock_acquire() {
-  lock_acquire_store other
-}
-
-lock_acquire_for_maintain() {
-  lock_acquire_store maintain
+  lock_open_external_store "${lock_file}"
+  lock_open_legacy_store
 }
 
 lock_acquire_cache() {
@@ -249,7 +211,7 @@ lock_acquire_cache() {
 
   if [[ "${VIRTDEV_CACHE_LOCK_PATH:-}" == "${lock_file}" ]] \
       && lock_fd_matches 8 "${lock_file}"; then
-    flock -n 8 || lock_die other "${lock_file}"
+    flock -n 8 || lock_die "${lock_file}"
     return 0
   fi
 
@@ -258,7 +220,7 @@ lock_acquire_cache() {
   if ! exec 8>>"${lock_file}"; then
     lock_setup_die "Cannot open lock file: '${lock_file}'"
   fi
-  flock -n 8 || lock_die other "${lock_file}"
+  flock -n 8 || lock_die "${lock_file}"
   printf '%d\n' "${BASHPID}" > "${lock_file}"
   export VIRTDEV_CACHE_LOCK_PATH="${lock_file}"
 }
@@ -273,7 +235,7 @@ lock_acquire_transfer_target() {
 
   if [[ "${VIRTDEV_TRANSFER_TARGET_LOCK_PATH:-}" == "${lock_file}" ]] \
       && lock_fd_matches 6 "${lock_file}"; then
-    flock -n 6 || lock_die other "${lock_file}"
+    flock -n 6 || lock_die "${lock_file}"
     return 0
   fi
 
@@ -282,8 +244,21 @@ lock_acquire_transfer_target() {
   if ! exec 6>>"${lock_file}"; then
     lock_setup_die "Cannot open transfer-target lock: '${lock_file}'"
   fi
-  flock -n 6 || lock_die other "${lock_file}"
+  flock -n 6 || lock_die "${lock_file}"
   printf '%d\n' "${BASHPID}" > "${lock_file}" \
     || lock_setup_die "Cannot record transfer-target lock holder: '${lock_file}'"
   export VIRTDEV_TRANSFER_TARGET_LOCK_PATH="${lock_file}"
+}
+
+# systemd user units share one namespace across stores. All acquisitions are
+# nonblocking, so taking the source and destination in either order is safe.
+lock_machine() {
+  local name fd
+  local root="/run/user/${EUID}/virtdev/units"
+  (umask 077; mkdir -p -- "${root}") || lock_setup_die "Cannot create ${root}"
+  for name in "$@"; do
+    [[ "${name}" =~ ^[a-zA-Z0-9_-]{1,64}$ ]] || lock_setup_die "Invalid unit name"
+    exec {fd}>>"${root}/${name}.lock" || lock_setup_die "Cannot open lock for ${name}"
+    flock -n "${fd}" || error 75 <<<"Another operation is using virtdev-${name}."
+  done
 }

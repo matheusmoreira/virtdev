@@ -9,7 +9,7 @@ trap 'rm -rf -- "${test_tmp}"' EXIT
 output="${test_tmp}/output"
 status=0
 VIRTDEV_PACKAGES="${test_tmp}/missing-packages" \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
 
 if (( status != 11 )); then
   printf 'expected missing-packages exit 11, got %d\n' "${status}" >&2
@@ -26,6 +26,7 @@ printf 'ok - installer rejects a missing explicit customization file\n'
 
 fixture_bin="${test_tmp}/bin"
 mkdir -p "${fixture_bin}"
+cp "${repository}/tests/fixtures/systemctl" "${fixture_bin}/systemctl"
 printf '#!/usr/bin/env bash\nexit 0\n' > "${fixture_bin}/socat"
 chmod +x "${fixture_bin}/socat"
 
@@ -38,7 +39,7 @@ PATH="${fixture_bin}:${PATH}" \
   VIRTDEV_HOME="${test_tmp}/home" \
   VIRTDEV_CACHE="${custom_cache}" \
   VIRTDEV_SSH_KEY="${ssh_key}" \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
 
 if (( status != 3 )); then
   printf 'expected missing default ISO exit 3, got %d\n' "${status}" >&2
@@ -61,8 +62,8 @@ status=0
 PATH="${fixture_bin}:${PATH}" \
   VIRTDEV_HOME="${mismatch_home}" \
   VIRTDEV_SSH_KEY="${ssh_key}" \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
-if (( status != 16 )) || [[ -e "${mismatch_home}/installation" ]]; then
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
+if (( status != 16 )) || [[ -e "${mismatch_home}/installation-stage" ]]; then
   printf 'installer accepted a mismatched SSH key pair (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2
@@ -75,8 +76,8 @@ status=0
 PATH="${fixture_bin}:${PATH}" \
   VIRTDEV_HOME="${malformed_home}" \
   VIRTDEV_SSH_KEY="${ssh_key}" \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
-if (( status != 16 )) || [[ -e "${malformed_home}/installation" ]]; then
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
+if (( status != 16 )) || [[ -e "${malformed_home}/installation-stage" ]]; then
   printf 'installer accepted a malformed SSH public key (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2
@@ -92,8 +93,8 @@ status=0
 PATH="${fixture_bin}:${PATH}" \
   VIRTDEV_HOME="${invalid_home}" \
   VIRTDEV_SSH_KEY="${invalid_key}" \
-  "${repository}/bin/virtdev-install" >"${output}" 2>&1 || status=$?
-if (( status != 16 )) || [[ -e "${invalid_home}/installation" ]]; then
+  "${repository}/bin/virtdev-install" probe >"${output}" 2>&1 || status=$?
+if (( status != 16 )) || [[ -e "${invalid_home}/installation-stage" ]]; then
   printf 'installer accepted an invalid SSH private key (status %d)\n' \
     "${status}" >&2
   cat "${output}" >&2

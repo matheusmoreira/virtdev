@@ -22,7 +22,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate arguments machine runtime
+import error validate arguments machine port
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 
@@ -53,7 +53,7 @@ case "${target_status}" in
 esac
 
 state="$(machine_state "${project}")"
-if [[ "${state}" == running ]] && ! runtime_network_ready "${VIRTDEV_MACHINE_RUNTIME_DIR}"; then
+if [[ "${state}" == running ]] && ! port_live "${project}" >/dev/null; then
   state=running-offline
 fi
 printf '%s\n' "${state}"

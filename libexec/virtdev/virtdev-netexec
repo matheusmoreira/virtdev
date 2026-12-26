@@ -228,7 +228,8 @@ finished='' status=0
 wait -n -p finished "${backend_pid}" "${qemu_pid}" || status=$?
 if [[ "${finished}" == "${backend_pid}" ]]; then
   runtime_network_publish "${runtime_dir}" offline "${backend_pid}" \
-    "${backend_identity}" "${forward_port:-0}"
+    "${backend_identity}" "${forward_port:-0}" \
+    || printf >&2 'Could not record offline state. The backend process has exited.\n'
   printf >&2 'Network backend exited (%s); QEMU remains running offline. Restart the VM to recover.\n' "${status}"
   backend_pid=''
   backend_identity=''

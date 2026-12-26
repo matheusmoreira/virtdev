@@ -135,11 +135,4 @@ VIRTDEV_LOCK_DIRECTORY="${test_tmp}/unsafe-link" \
   >"${test_tmp}/unsafe" 2>&1 || status=$?
 (( status == 76 ))
 
-for script in virtdev-recreate virtdev-upgrade; do
-  grep -Eq '^import .* lock($| )' "${repository}/bin/${script}"
-  grep -Fq 'lock_acquire' "${repository}/bin/${script}"
-done
-grep -Fq 'lock_acquire_cache' "${repository}/bin/virtdev-iso"
-grep -Fq 'lock_acquire_cache' "${repository}/bin/virtdev-nuke"
-
 printf 'ok - stable store/cache locks serialize deletion and composed commands\n'

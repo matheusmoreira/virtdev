@@ -66,12 +66,14 @@ class Launch(unittest.TestCase):
             shutil.copy(REPO / "bin" / command, bin_dir)
         shutil.copy(REPO / "libexec/virtdev/virtdev-netexec", private)
         self.ctl = bin_dir / "virtdev"
-        (root / "store/system").mkdir()
-        (root / "store/system/generation").write_text("1\n")
-        (project / "generation").write_text("1\n")
+        shutil.copy(REPO / "libexec/virtdev/virtdev-store", private)
+        (root / "store/.virtdev-store").write_text("v1 " + "1" * 32 + "\n")
         (project / "guest-contract").write_text("ssh-host-identity=1\n")
-        for name in ("system.qcow2", "home.qcow2", "nvram"):
-            (project / name).touch()
+        subprocess.run(["bash", "-c", 'source "$1"; VIRTDEV_HOME="$2" fixture_identity probe',
+                        "_", REPO / "tests/support/store.bash", root / "store"], check=True)
+        for name in ("system.qcow2", "home.qcow2"):
+            subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", project / name, "8M"], check=True)
+        (project / "nvram").write_bytes(b"variables")
         (root / "firmware").touch()
         (root / "state").write_text("inactive\n")
         self.monitor = socketserver.UnixStreamServer(str(root / "peer"), Monitor)
@@ -92,6 +94,7 @@ class Launch(unittest.TestCase):
         script(bin_dir / "systemctl", """
 case " $* " in
     *" stop "*) echo inactive > "$HOME/state"; touch "$HOME/stopped" ;;
+    *" --property=Description "*) cat "$HOME/description" ;;
     *" --property=ActiveState "*) cat "$HOME/state" ;;
     *" --property=ExecMainStatus "*) cat "$HOME/exit-status" ;;
     *" --property=ExecMainPID "*) echo "$LIVE_PID" ;;
@@ -111,6 +114,9 @@ if [[ " $* " == *" --collect "* ]]; then
     exec "$HOME/libexec/virtdev/virtdev-vfio" probe "${!#}"
 fi
 printf '%s\\0' "$@" > "$HOME/args"
+for arg in "$@"; do
+    if [[ "$arg" == --description=* ]]; then echo "${arg#*=}" > "$HOME/description"; fi
+done
 if [[ -f "$HOME/exit-status" ]]; then
     echo failed > "$HOME/state"
     cat "$HOME/phase" > "$PROJECT/launch.phase"

@@ -35,7 +35,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate lock arguments project terminal port qemu network runtime lifecycle integer ssh
+import error validate lock arguments project terminal port qemu network runtime lifecycle integer ssh store
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_VM_MEMORY:=4096}"
@@ -115,97 +115,14 @@ network_zone_valid "${zone}" \
   || error 22 <<<"Unknown or invalid zone '${zone}'. Check ~/.config/virtdev/zones/${zone}."
 slice="$(network_slice_for "${zone}")"
 
-# Held until after systemd confirms the transient unit is active, so
-# any other virtdev script that arrives during the critical section
-# waits for either (a) this start to complete and the unit to be
-# visible via 'systemctl is-active', or (b) this start to fail cleanly.
 lock_acquire
-
+lock_machine "${project}"
 project_require_ordinary "${project}"
-
 ssh_guest_contract_require "${project}"
-
-for file in system.qcow2 home.qcow2 nvram; do
-  if [[ ! -f "${project_directory}/${file}" \
-      || -L "${project_directory}/${file}" ]]; then
-    error 4 <<<"Project file missing: '${project_directory}/${file}'"
-  fi
-done
-
-# Harden the per-project directory so that socket files (monitor, console,
-# network) are not reachable by other local users. Pre-existing directories
-# (created before this hardening) are updated on every start.
-chmod 0700 "${project_directory}"
 
 if [[ ! -f "${OVMF_CODE}" ]]; then
   error 5 <<<"Firmware not found: '${OVMF_CODE}'"
 fi
-
-# Detached projects have standalone images with no backing dependency. A
-# detached marker whose topology cannot be inspected is never treated as a
-# coupled project.
-detached_status=0
-project_is_detached "${project}" || detached_status=$?
-case "${detached_status}" in
-  0) ;;
-  1)
-
-# Detect base system changes since this project was created.
-# After virtdev-maintain reseals the base, existing delta images
-# are silently composed against the new base content by QEMU,
-# which may produce filesystem corruption.
-# Both generation files must exist — otherwise there is no way to
-# guarantee the delta is safe against the current base.
-system_directory="${VIRTDEV_HOME}"/system
-system_generation_file="${system_directory}/generation"
-project_generation_file="${project_directory}/generation"
-
-if [[ ! -f "${system_generation_file}" ]]; then
-  error 9 <<MESSAGE
-Base system generation file missing: '${system_generation_file}'
-Reinstall the base system: virtdev-install + virtdev-seal
-MESSAGE
-fi
-
-if [[ ! -f "${project_generation_file}" ]]; then
-  error 10 <<MESSAGE
-Project generation file missing: '${project_generation_file}'
-Compatibility with the current base cannot be proven. Do not destroy this
-project if its disks contain needed data. Recover or back it up with the base
-and virtdev version known to match it, then recreate from that verified
-snapshot on the current base.
-MESSAGE
-fi
-
-system_generation="$(generation_read_base "${system_generation_file}")"
-project_generation="$(generation_read_project "${project_generation_file}")"
-
-if [[ "${system_generation}" != "${project_generation}" ]]; then
-  error 11 <<MESSAGE
-Base system has changed since this project was created.
-
-	System generation:  ${system_generation}
-	Project generation: ${project_generation}
-
-Starting this project may cause filesystem corruption.
-Do not destroy it: that can erase the only remaining project data. Use the
-previous base and matching virtdev version to take a backup, or recover the
-disks offline. After verifying a snapshot, rebuild with:
-
-    virtdev-recreate --no-backup --snapshot <YYYY-MM-DD/HH-MM-SS> ${project}
-MESSAGE
-fi
-
-    ;;
-  *)
-    error 10 <<MESSAGE
-Project generation or detached disk topology cannot be proven: '${project_directory}'
-Do not destroy or recreate this project if its disks contain needed data.
-Restore qemu-img and readable ordinary image files, then inspect the project
-before retrying.
-MESSAGE
-    ;;
-esac
 
 unit=virtdev-"${project}"
 
@@ -237,6 +154,9 @@ MESSAGE
 }
 
 require_terminal_unit
+store_require_stopped "${project}"
+store_run start "${project}"
+chmod 0700 "${project_directory}"
 
 declare -a gpu_args=() gpu_properties=()
 gpu_token=''
@@ -255,7 +175,6 @@ if [[ "${flags[gpu]}" == 1 ]]; then
   qmp_timeout=30
 fi
 
-ssh_host_identity_ensure "${project}"
 ssh_host_key="$(ssh_host_identity_key "${project}")"
 
 # Resolve SSH port
@@ -305,6 +224,10 @@ unsubmitted_cleanup_safe=1
 cleanup_failed_start() {
   (( vm_started )) && return 0
   if (( unit_owned )); then
+    if [[ "$(machine_invocation "${project}")" != "${launch_id}" ]]; then
+      printf >&2 'Could not confirm the original launch. Preserving runtime controls.\n'
+      return 0
+    fi
     local cleanup_status=0
     lifecycle_stop_and_clean \
       "${unit}" "${project_directory}" "${VIRTDEV_STOP_TIMEOUT}" \
@@ -386,13 +309,15 @@ declare -a netexec_opts=(
 # submitting a new owner for the same runtime paths.
 unsubmitted_cleanup_safe=0
 require_terminal_unit
+launch_id="$(tr -d '-' < /proc/sys/kernel/random/uuid)"
+owner="$(machine_owner "${project}")"
 submission_status=0
 systemd-run \
     --user \
     --expand-environment=no \
     --unit="${unit}" \
     --slice="${slice}" \
-    --description="virtdev project virtual machine: ${project}" \
+    --description="${owner} ${launch_id}" \
     --setenv="XDG_CONFIG_HOME=${XDG_CONFIG_HOME:-${HOME}/.config}" \
     --setenv="VIRTDEV_STOP_MONITOR_SOCK=$(runtime_monitor_sock "${project_directory}")" \
     --property="ExecStop=${virtdev_libexec_directory}/virtdev-stop-acpi ${project} \${MAINPID}" \
@@ -507,6 +432,8 @@ if [[ -n "${gpu_token}" ]]; then
 fi
 
 # Publish the running signal last and atomically.
+[[ "$(machine_invocation "${project}")" == "${launch_id}" ]] \
+  || error 17 <<<"The running service changed during startup."
 if ! lifecycle_publish_ready "${project_directory}" "${port}"; then
   error 17 <<<"Could not publish runtime readiness: '${port_file}'"
 fi

@@ -79,13 +79,10 @@ ssh_guest_contract_require() {
   local -r project="${1}"
   _ssh_project_name_valid "${project}" || return 2
   local directory="${VIRTDEV_HOME}/projects/${project}"
-  [[ "${project}" != maintenance ]] || directory="${VIRTDEV_HOME}/system"
   ssh_guest_contract_valid "${directory}" \
     || error "${ssh_guest_contract_exit_code}" <<MESSAGE
 Guest SSH contract marker is missing or incompatible: '${directory}/${ssh_guest_contract_name}'
-No insecure fallback was attempted. If this image predates strict host identity,
-use the previous virtdev version to back it up, then install and seal the current
-ISO and recreate or restore it. virtdev-upgrade cannot cross that boundary.
+Use the previous tools for recovery and migrate the guest before switching launchers.
 MESSAGE
 }
 

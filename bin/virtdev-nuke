@@ -19,7 +19,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error lock arguments snapshot confirm terminal project mount
+import error lock arguments store confirm terminal project mount
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_CACHE:="${XDG_CACHE_HOME:-${HOME}/.cache}/virtdev"}"
@@ -130,18 +130,6 @@ MESSAGE
   done <<< "${units}"
 }
 
-require_maintenance_stopped() {
-  if ! project_is_stopped maintenance; then
-    error 4 <<MESSAGE
-Maintenance virtual machine is running or has indeterminate state.
-Stop and verify it before nuking:
-    virtdev-stop maintenance
-    systemctl --user status virtdev-maintenance
-All virtual machines must be stopped before nuking.
-MESSAGE
-  fi
-}
-
 require_projects_stopped() {
   declare -a nuke_projects=()
   project_list_into nuke_projects \
@@ -160,7 +148,7 @@ MESSAGE
 
 require_every_machine_stopped() {
   require_loaded_units_stopped
-  require_maintenance_stopped
+  store_run nuke-check all
   require_projects_stopped
 }
 
@@ -174,32 +162,10 @@ for path in "${VIRTDEV_HOME}" "${VIRTDEV_CACHE}"; do
   fi
 done
 
-backups_root="${VIRTDEV_HOME}/backups"
-if [[ -d "${backups_root}" ]]; then
-  declare -a backup_projects=()
-  # shellcheck disable=SC2154  # imported through project
-  enumerate_nul_sorted backup_projects "${enumerate_max_bytes}" \
-    "${enumerate_max_records}" \
-    find "${backups_root}" -maxdepth 1 -mindepth 1 -type d -printf '%f\0' \
-    || error 3 <<<'Could not completely enumerate backup roots; nuke was refused.'
-  if (( ${#backup_projects[@]} > 0 )); then
-    printf >&2 '\nBackup snapshots:\n'
-    for bp in "${backup_projects[@]}"; do
-      bp_dir="${backups_root}/${bp}"
-      count=0
-      snapshot_count_into count "${bp}" \
-        || error 3 <<<'Could not completely enumerate backup snapshots; nuke was refused.'
-      size="$(du -sh "${bp_dir}" 2>/dev/null | cut -f1 || true)"
-      printf >&2 '\t%s\t%s\t(%d snapshots)\n' "${size}" "${bp_dir}" "${count}"
-    done
-  fi
-fi
-
 printf >&2 '\nThis includes:\n'
 printf >&2 '\tALL project virtual machines\n'
 printf >&2 '\tALL disk images\n'
 printf >&2 '\tALL backup snapshots\n'
-printf >&2 '\tBase system images\n'
 printf >&2 '\tSSH keys\n'
 printf >&2 '\tISOs\n'
 printf >&2 '\nThis operation is irreversible.\n'

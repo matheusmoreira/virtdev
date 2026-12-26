@@ -57,14 +57,7 @@ case "${target_status}" in
   "${machine_target_missing}") error 3 <<<"Machine target not found: ${project}" ;;
 esac
 
-if ! machine_is_running "${project}"; then
-  error 4 <<MESSAGE
-Virtual machine is not running: ${project}
-Start it with: virtdev-start ${project}
-MESSAGE
-fi
-
 port=""
-port_require port "${project}"
+port_require_live port "${project}"
 
 printf '%s\n' "${port}"

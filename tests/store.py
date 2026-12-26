@@ -61,6 +61,81 @@ class Store(unittest.TestCase):
             time.sleep(0.08)
         self.fail("clock did not advance")
 
+    def cli(self, *args, ok=True, **env):
+        path = self.home / "bin"
+        if not path.exists():
+            path.mkdir()
+            (path / "systemctl").symlink_to(ROOT / "tests/fixtures/systemctl")
+        options = dict(os.environ, VIRTDEV_HOME=str(self.home), PATH=f"{path}:{os.environ['PATH']}")
+        options.update(env)
+        result = subprocess.run([ROOT / "bin/virtdev", *args], capture_output=True, text=True, env=options)
+        self.assertEqual(result.returncode == 0, ok, (args, result.returncode, result.stderr))
+        return result.stdout.strip()
+
+    def test_commands(self):
+        for args in [("backup",), ("backup", "--list", "demo", "today"),
+                     ("restore", "demo"), ("restore", "demo", ""),
+                     ("backup", "--full", "--incremental", "demo"),
+                     ("backup", "--flatten", "demo"), ("clone", "demo", "maintenance")]:
+            self.cli(*args, ok=False)
+        for state in ("active", "activating", "deactivating", "unknown"):
+            self.cli("backup", "demo", SYSTEMCTL_ACTIVE_STATE=state, ok=False)
+        self.assertFalse(self.archive.exists())
+        self.cli("clone", "demo", "clone")
+        cloned = self.home / "projects/clone"
+        self.assertNotEqual(self.key, (cloned / "ssh-host/host_key.pub").read_bytes())
+        self.cli("clone", "demo", "clone", ok=False)
+        self.cli("backup", "--full", "clone")
+        date = self.cli("backup", "--differential", "demo")
+        self.assertEqual(self.cli("backup", "--list", "demo"), date + "\tfull")
+        self.cli("restore", "demo", date, ok=False)
+        fill(self.disk, 77)
+        self.cli("restore", "--replace", "demo", date, SYSTEMCTL_UNREACHABLE="1", ok=False)
+        read(self.disk, 77)
+        self.cli("restore", "--replace", "demo", date)
+        read(self.disk, 33)
+        self.cli("destroy", "--yes", "demo")
+        self.cli("clone", "clone", "demo", ok=False)
+        self.assertEqual(self.cli("backup", "--list", "demo"), date + "\tfull")
+        self.cli("restore", "demo", date)
+        self.assertEqual(self.key, (self.vm / "ssh-host/host_key.pub").read_bytes())
+        self.cli("backup", "--delete", "demo", date)
+        self.assertEqual(self.cli("backup", "--list", "demo"), "")
+
+    def test_unit_ownership_and_live_port(self):
+        import shutil
+        other = self.home.parent / "other"
+        alternate = self.home.parent / "alias"
+        alternate.symlink_to(self.home)
+        (self.vm / "port").write_text("2222\n")
+        ticks = Path("/proc/self/stat").read_text().split()[21]
+        state = self.vm / "network.state"
+        state.write_text(f"v1 ready {os.getpid()} {ticks} 2222\n")
+        shutil.copytree(self.home, other)
+        active = self.home.parent / "state"
+        marker = self.home.parent / "stopped"
+        for owner, secondary in ((self.home, other), (other, self.home)):
+            active.write_text("active\n")
+            env = dict(SYSTEMCTL_STATE_FILE=str(active), SYSTEMCTL_STOP_FILE=str(marker),
+                       SYSTEMCTL_HOME=str(owner), VIRTDEV_HOME=str(secondary))
+            self.cli("stop", "demo", ok=False, **env)
+            self.assertFalse(marker.exists())
+            self.assertTrue((secondary / "projects/demo/port").is_file())
+            self.cli("port", "demo", ok=False, **env)
+            self.assertEqual(self.cli("status", "demo", **env), "unknown")
+            self.assertNotIn("2222", self.cli("list", **env))
+            env["VIRTDEV_HOME"] = str(alternate if owner == self.home else owner)
+            self.assertEqual(self.cli("port", "demo", **env), "2222")
+            (owner / "projects/demo/port").write_text("2223\n")
+            self.assertEqual(self.cli("status", "demo", **env), "running-offline")
+            self.cli("port", "demo", ok=False, **env)
+            self.assertNotIn("2223", self.cli("list", **env))
+            self.cli("stop", "demo", **env)
+            self.assertTrue(marker.exists())
+            marker.unlink()
+            if owner == self.home:
+                (self.vm / "port").write_text("2222\n")
+
     def test_restore_and_flatten(self):
         a = self.capture()
         fill(self.disk, 44)
