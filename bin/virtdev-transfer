@@ -579,7 +579,7 @@ transfer_copy_tree_core() {
         "${remaining}" "${copy_tree_helper}" \
         "${source_tree}" "${destination_parent}" \
         "${VIRTDEV_TRANSFER_MAX_BYTES}" "${VIRTDEV_TRANSFER_MAX_ENTRIES}" \
-        "${transfer_free_space_reserve}" "${transfer_inode_reserve}" > "${summary}" || copy_status=$?
+        "${transfer_free_space_reserve}" "${transfer_inode_reserve}" strip-setid > "${summary}" || copy_status=$?
   bounded_stderr_emit "${capture}" \
     "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" || diagnostic_status=$?
   case "${diagnostic_status}" in

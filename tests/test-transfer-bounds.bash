@@ -109,6 +109,7 @@ run_transfer() {
 }
 
 printf 'payload\n' > "${test_tmp}/archive-source/item"
+chmod 6755 "${test_tmp}/archive-source/item"
 tar -C "${test_tmp}/archive-source" -cf "${test_tmp}/file.tar" \
   --transform='s,^item$,payload/item,' item
 
@@ -123,7 +124,7 @@ destination="${test_tmp}/downloaded"
 status=0
 run_transfer "${test_tmp}/file.tar" file "${destination}" \
   >"${test_tmp}/success.output" 2>&1 || status=$?
-if (( status != 0 )) || [[ ! -f "${destination}" ]] \
+if (( status != 0 )) || [[ ! -f "${destination}" || -u "${destination}" || -g "${destination}" ]] \
     || [[ "$(< "${destination}")" != payload ]]; then
   printf 'bounded file download failed (status %d)\n' "${status}" >&2
   cat "${test_tmp}/success.output" >&2

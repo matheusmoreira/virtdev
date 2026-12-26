@@ -1876,13 +1876,14 @@ int main(int argc, char *argv[])
 	int is_new = 0;
 	int result = COPY_ERROR;
 
-	if (argc != 7 ||
+	/* Older helpers preserve set-ID bits unless explicitly told to strip them. */
+	if (argc != 8 || strcmp(argv[7], "strip-setid") ||
 	    parse_u64(argv[3], &maximum_bytes) ||
 	    parse_u64(argv[4], &maximum_entries) ||
 	    parse_u64(argv[5], &reserve_bytes) ||
 	    parse_u64(argv[6], &reserve_inodes) || !maximum_entries) {
 		fprintf(stderr, "usage: %s source destination-parent max-bytes "
-			"max-entries reserve-bytes reserve-inodes\n", argv[0]);
+			"max-entries reserve-bytes reserve-inodes strip-setid\n", argv[0]);
 		return USAGE_ERROR;
 	}
 
