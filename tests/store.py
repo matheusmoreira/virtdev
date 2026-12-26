@@ -219,6 +219,15 @@ class Store(unittest.TestCase):
         self.call("delete", "demo", date, failure="private regular")
         self.call("nuke-check", "all", failure="private regular")
 
+    def test_commented_key_is_incompatible(self):
+        keys = self.vm / "ssh-host"
+        (keys / "host_key").unlink()
+        run("ssh-keygen", "-qt", "ed25519", "-N", "", "-C", "demo@host", "-f", keys / "host_key")
+        public = run("ssh-keygen", "-y", "-f", keys / "host_key")
+        (keys / "host_key.pub").write_bytes(public)
+        (keys / "known_hosts").write_bytes(b"virtdev-demo " + public)
+        self.call("start", "demo", failure="identity mismatch")
+
     def test_identity_and_disk_size(self):
         import hashlib
         date = self.capture()

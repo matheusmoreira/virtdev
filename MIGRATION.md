@@ -54,11 +54,24 @@ fingerprint from the console. Do not record `guest-contract` or boot
 through the normal launcher until this works. If the old guest cannot
 satisfy these checks, retain it on the old release.
 
-For the final name, prepare a fresh Ed25519 server identity in the
-matching private `ssh-host` directory. It requires a 0700 directory,
-a 0600 `host_key`, the public line from `ssh-keygen -y` in `host_key.pub`
-and the same line prefixed by `virtdev-NAME ` in `known_hosts`. Include
-only the persistent files in [the layout](DESIGN.md#data-layout).
+After the guest checks pass and the candidate is stopped, record
+`ssh-host-identity=1` followed by one newline in `guest-contract`.
+Prepare the server identity inside the private candidate directory.
+Set `name` to the final VM name. The guest requires an empty key comment.
+Use a fresh directory so the commands stop if an identity is already present.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir -m 0700 ssh-host
+  ssh-keygen -qt ed25519 -N '' -C '' -f ssh-host/host_key
+  ssh-keygen -y -f ssh-host/host_key > ssh-host/host_key.pub
+  printf 'virtdev-%s %s\n' "${name:?set the final name}" "$(< ssh-host/host_key.pub)" > ssh-host/known_hosts
+)
+```
+
+Include only the persistent files in [the layout](DESIGN.md#data-layout).
 Publish the validated candidate under its original name in the new
 store while launchers are quiescent. Preserve any existing working VM
 or saved history at that name. Never overwrite either to make room.

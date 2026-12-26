@@ -123,7 +123,8 @@ def key_state(folder, name, create=False):
     require(regular(key).st_mode & 0o777 in (0o600, 0o400) and 0 < key.stat().st_size <= 16384,
             f"Invalid private key file: {key}")
     public = run("ssh-keygen", "-y", "-P", "", "-f", key, output=True)
-    require(public.startswith(b"ssh-ed25519 ") and public == small(keys / "host_key.pub") and
+    # The installed guest also derives the key and requires exactly two fields.
+    require(re.fullmatch(rb"ssh-ed25519 \S+\n", public) and public == small(keys / "host_key.pub") and
             small(keys / "known_hosts") == f"virtdev-{name} ".encode() + public,
             f"SSH identity mismatch for {name} in {folder}")
 
