@@ -435,7 +435,7 @@ install_display_progress() {
 
 printf >&2 'Booting installer...\n'
 printf >&2 'On failure, attach to the console for debugging:\n'
-printf >&2 '    socat - UNIX-CONNECT:%s\n\n' "${console_sock}"
+printf >&2 '    (cd -- %q && socat - UNIX-CONNECT:console.sock)\n\n' "${installation_directory}"
 
 declare -a install_network_argv=()
 qemu_network_command install_network_argv "${installation_directory}"
@@ -510,7 +510,7 @@ guest_contract_seen=0
 if [[ -S "${install_sock}" ]]; then
   mkfifo "${progress_fifo}"
   install_spawn_phase=1
-  socat -u UNIX-CONNECT:"${install_sock}" - > "${progress_fifo}" 2>/dev/null &
+  runtime_exec_socat "${install_sock}" read > "${progress_fifo}" 2>/dev/null &
   socat_pid=$!
   install_spawn_complete
 
@@ -608,7 +608,7 @@ MESSAGE
 elif child_is_active "${qemu_pid}"; then
   printf >&2 '\n%s\n' "$(terminal_write fg=red 'Installation did not complete successfully.' reset)"
   printf >&2 'Attach to the console for debugging:\n'
-  printf >&2 '    socat - UNIX-CONNECT:%s\n' "${console_sock}"
+  printf >&2 '    (cd -- %q && socat - UNIX-CONNECT:console.sock)\n' "${installation_directory}"
   printf >&2 'Press Ctrl-C to terminate the virtual machine.\n'
   wait "${qemu_pid}" 2>/dev/null || true
   qemu_pid=''

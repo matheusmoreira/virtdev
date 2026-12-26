@@ -42,7 +42,8 @@ case "${QEMU_TEST_MODE:-stuck}" in
       case "${argument}" in
         socket,path=*,server=on,wait=off,id=install_ch)
           install_socket="${argument#socket,path=}"
-          install_socket="${install_socket%%,*}"
+          install_socket="${install_socket%,server=on,wait=off,id=install_ch}"
+          install_socket="${install_socket//,,/,}"
           ;;
       esac
     done
@@ -59,8 +60,10 @@ case "${QEMU_TEST_MODE:-stuck}" in
     }
     trap cleanup_bridge HUP INT TERM
 
-    /usr/bin/socat -u OPEN:"${QEMU_PROGRESS_FILE:?}" \
-      UNIX-LISTEN:"${install_socket}" &
+    (
+      cd -- "${install_socket%/*}"
+      exec /usr/bin/socat -u - UNIX-LISTEN:"${install_socket##*/}"
+    ) <"${QEMU_PROGRESS_FILE:?}" &
     bridge_pid=$!
     wait "${bridge_pid}"
     bridge_pid=''

@@ -7,7 +7,7 @@ set -euo pipefail
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../lib/virtdev/import"
 
-import validate
+import validate runtime
 
 (( $# >= 1 && $# <= 2 )) || exit 64
 project="${1}"
@@ -41,8 +41,7 @@ start_time="$(process_start_time "${main_pid}" 2>/dev/null || true)"
 monitor_sock="${VIRTDEV_STOP_MONITOR_SOCK:-}"
 if [[ -S "${monitor_sock}" ]] && command -v socat &>/dev/null; then
   printf >&2 'Sending ACPI powerdown to: %s\n' "${project}"
-  printf 'system_powerdown\n' \
-    | socat -u - UNIX-CONNECT:"${monitor_sock}" &>/dev/null || true
+  (runtime_exec_socat "${monitor_sock}" write <<<system_powerdown) &>/dev/null || true
 fi
 
 while [[ "$(process_start_time "${main_pid}" 2>/dev/null || true)" == "${start_time}" ]]; do

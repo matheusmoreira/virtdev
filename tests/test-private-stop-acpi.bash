@@ -25,13 +25,13 @@ cleanup() {
 trap cleanup EXIT
 
 fixture_bin="${test_tmp}/bin"
-runtime_dir="${test_tmp}/home/projects/probe"
+runtime_dir="${test_tmp}/home,dir/projects/probe"
 monitor_sock="${runtime_dir}/monitor.sock"
 capture="${test_tmp}/capture"
 mkdir -p "${fixture_bin}" "${runtime_dir}"
 ln -s "${repository}/tests/fixtures/systemctl" "${fixture_bin}/systemctl"
 
-socat UNIX-LISTEN:"${monitor_sock}" SYSTEM:"cat >${capture}" &
+(cd "${runtime_dir}" && exec socat UNIX-LISTEN:monitor.sock SYSTEM:"cat >${capture}") &
 listener_pid=$!
 for _ in {1..50}; do
   [[ -S "${monitor_sock}" ]] && break

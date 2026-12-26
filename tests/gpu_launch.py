@@ -52,7 +52,7 @@ def script(path, body):
 
 class Launch(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = tempfile.TemporaryDirectory(prefix="gpu,")
         self.addCleanup(tmp.cleanup)
         root = self.root = Path(tmp.name)
         bin_dir = root / "bin"

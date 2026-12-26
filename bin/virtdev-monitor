@@ -74,4 +74,4 @@ if ! command -v socat &>/dev/null; then
 fi
 
 printf >&2 'Attaching to QEMU monitor of %s.\nExit with Ctrl-C.\n\n' "${project}"
-exec socat - UNIX-CONNECT:"${monitor_sock}"
+runtime_exec_socat "${monitor_sock}"

@@ -12,7 +12,7 @@
 # coprocess write end stays open so SHUT_WR cannot truncate a delayed response.
 #
 set -euo pipefail
-import deadline integer
+import deadline integer runtime
 
 # Per-read stall, chunk, and total captured-reply bounds.
 readonly _qmp_reply_read_timeout=0.1
@@ -139,7 +139,7 @@ _qmp_exchange() {
   local -r deadline_ms=$(( now_ms + timeout_seconds * 1000 ))
   local -r reply_deadline_ms=$(( deadline_ms - _qmp_cleanup_reserve_ms ))
   # `exec` makes QMPCO_PID the socat process, so cleanup reaps the right PID.
-  coproc QMPCO { exec socat - UNIX-CONNECT:"${sock}" 2>/dev/null; }
+  coproc QMPCO { runtime_exec_socat "${sock}" 2>/dev/null; }
   # Bash clears QMPCO metadata when the coprocess exits; save it immediately.
   local -r rfd="${QMPCO[0]}" wfd="${QMPCO[1]}" sock_pid="${QMPCO_PID}"
 

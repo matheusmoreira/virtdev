@@ -176,7 +176,7 @@ if [[ -e "${failed_home}/installation-stage" || -e "${failed_home}/projects/prob
   exit 1
 fi
 
-success_home="${test_tmp}/success-home"
+success_home="${test_tmp}/success,home"
 mkdir "${success_home}"
 success_alias="${test_tmp}/$(printf '%0120d' 0)"
 ln -s "${success_home}" "${success_alias}"

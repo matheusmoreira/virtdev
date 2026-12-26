@@ -78,4 +78,4 @@ if ! command -v socat &>/dev/null; then
 fi
 
 printf >&2 'Attaching to serial console of %s.\nDetach with Ctrl-].\n\n' "${project}"
-exec socat - UNIX-CONNECT:"${console_sock}"
+runtime_exec_socat "${console_sock}"

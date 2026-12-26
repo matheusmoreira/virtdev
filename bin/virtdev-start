@@ -27,7 +27,7 @@
 #
 # Serial console access (when SSH is unavailable):
 #
-#     socat - UNIX-CONNECT:${VIRTDEV_HOME}/projects/<project>/console.sock
+#     virtdev console -- <project>
 #
 
 set -euo pipefail
