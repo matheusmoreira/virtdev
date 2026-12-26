@@ -42,8 +42,9 @@ class Store(unittest.TestCase):
         self.archive = self.home / "archives/demo"
         self.disk = self.vm / "system.qcow2"
 
-    def call(self, *args, failure=None):
-        result = subprocess.run([STORE, self.home, *args], capture_output=True, text=True)
+    def call(self, *args, failure=None, **env):
+        result = subprocess.run([STORE, self.home, *args], capture_output=True, text=True,
+                                env={**os.environ, **env})
         if failure:
             self.assertNotEqual(result.returncode, 0, args)
             self.assertIn(failure, result.stderr)
@@ -209,22 +210,51 @@ class Store(unittest.TestCase):
         os.link(self.vm / "nvram", self.home / "linked")
         self.call("start", "demo", failure="private regular")
 
-    def test_interrupted_exchange(self):
-        # Simulate death immediately either side of the publisher's rename.
-        stage = self.vm.parent / ".demo.stage"
-        pending = self.vm.parent / ".demo.pending"
-        for swapped in (False, True):
-            run("cp", "-a", self.vm, stage)
-            fill(stage / "system.qcow2", 88)
-            pending.write_text(json.dumps([[f.stat().st_dev, f.stat().st_ino]
-                                           for f in (self.vm, stage)]))
-            if swapped:
-                run(STORE.with_name("virtdev-publish"), "exchange", stage, self.vm)
-            self.call("start", "demo", failure="committed" if swapped else "unchanged")
-            self.assertFalse(pending.exists())
-            self.assertFalse(stage.exists())
-            read(self.disk, 88 if swapped else 33)
+    def fault(self, source):
+        library = self.home.parent / (source + ".so")
+        run("cc", "-shared", "-fPIC", "-o", library, ROOT / f"tests/support/publish-{source}.c")
+        return str(library)
+
+    def test_interrupted_restore(self):
+        date = self.capture()
+        fill(self.disk, 88)
+        for fault, outcome, expected in [("pre-sync-fail", "unchanged", 88),
+                                         ("sync-fail", "committed", 33)]:
+            self.call("restore", "demo", date, "replace", failure="Publication uncertain",
+                      LD_PRELOAD=self.fault(fault))
+            for suffix in ["stage", "pending"]:
+                self.assertTrue((self.vm.parent / f".demo.{suffix}").exists())
+            self.call("start", "demo", failure=outcome)
+            read(self.disk, expected)
             self.call("start", "demo")
+            for suffix in ["stage", "pending"]:
+                self.assertFalse((self.vm.parent / f".demo.{suffix}").exists())
+
+    def test_interrupted_flatten_and_delete(self):
+        parent = self.capture()
+        fill(self.disk, 44)
+        child = self.capture("incremental")
+        marker = self.home.parent / "exchanged"
+        self.call("flatten", "demo", child, failure="Publication uncertain",
+                  LD_PRELOAD=self.fault("exchange-then-exit"),
+                  TRANSFER_EXIT_AFTER_EXCHANGE_TARGET=str(self.archive / child),
+                  TRANSFER_EXIT_AFTER_EXCHANGE_MARKER=str(marker))
+        self.assertTrue(marker.exists())
+        # The first delete only reconciles the displaced delta. It can still
+        # depend on the requested parent until cleanup finishes.
+        self.call("delete", "demo", parent, failure="committed")
+        self.assertTrue((self.archive / parent).exists())
+        self.call("delete", "demo", parent)
+        self.call("restore", "demo", child, "replace")
+        read(self.disk, 44)
+        self.call("destroy", "demo")
+        self.call("delete", "demo", child, failure="Publication uncertain",
+                  LD_PRELOAD=self.fault("sync-fail"))
+        # Simulate an interrupted cleanup after the leaf left the inventory.
+        date = self.archive / child
+        (date.with_name("." + date.name + ".stage") / "nvram").unlink()
+        self.call("admit", "demo", failure="committed")
+        self.call("admit", "demo")
 
 
 if __name__ == "__main__":
