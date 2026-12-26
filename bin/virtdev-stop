@@ -74,27 +74,15 @@ MESSAGE
   printf >&2 '%s\n' "$(terminal_write fg=green "Virtual machine stopped: ${project}" reset " (QEMU exit ${qemu_exit})")"
 }
 
-# A bounded initial probe may short-circuit only on a proven terminal unit.
+# The name lock excludes a new launch. machine_active_state already
+# checks the owner for every loaded, non-inactive unit.
 case "$(machine_active_state "${project}")" in
-  active|activating|deactivating|failed|inactive) ;;
-  *) error 6 <<<"Cannot establish the service state or ownership of ${unit}." ;;
-esac
-initial_status=0
-lifecycle_confirm_terminal "${unit}" 1 || initial_status=$?
-case "${initial_status}" in
-  "${lifecycle_stop_clean}")
+  inactive|failed)
     stop_finalize
     exit 0
     ;;
-  "${lifecycle_stop_indeterminate}")
-    error 6 <<MESSAGE
-Cannot reach the user systemd manager to stop: ${project}
-Its state is indeterminate (no session bus — an unset/stale XDG_RUNTIME_DIR, or a
-login-less ssh/cron context). Ensure your user session is reachable, then retry.
-MESSAGE
-    ;;
-  "${lifecycle_stop_timeout}") ;;
-  *) error 5 <<<"Could not classify unit state for ${unit}" ;;
+  active|activating|deactivating) ;;
+  *) error 6 <<<"Cannot establish the service state or ownership of ${unit}." ;;
 esac
 
 stop_result_or_error() {
@@ -118,8 +106,6 @@ MESSAGE
   esac
 }
 
-machine_invocation "${project}" >/dev/null \
-  || error 6 <<<"Cannot confirm that this store owns ${unit}."
 stop_status=0
 lifecycle_stop_and_confirm "${unit}" "$(( VIRTDEV_STOP_TIMEOUT * 2 + 2 ))" \
   || stop_status=$?

@@ -30,6 +30,14 @@ done
   export SYSTEMCTL_STOP_FILE="${test_tmp}/called" SYSTEMCTL_STATE_FILE="${test_tmp}/state"
   export VIRTDEV_HOME="${test_tmp}/store"
   mkdir -p "${VIRTDEV_HOME}/projects/timeout"
+  echo inactive > "${SYSTEMCTL_STATE_FILE}"
+  timeout 8 "${repository}/bin/virtdev-stop" timeout
+  [[ ! -e "${SYSTEMCTL_STOP_FILE}" ]]
+  status=0
+  SYSTEMCTL_UNREACHABLE=1 timeout 8 "${repository}/bin/virtdev-stop" timeout \
+    >"${test_tmp}/unavailable" 2>&1 || status=$?
+  [[ "${status}" == 6 && ! -e "${SYSTEMCTL_STOP_FILE}" ]]
+
   echo active > "${SYSTEMCTL_STATE_FILE}"
   VIRTDEV_STOP_TIMEOUT=86400 timeout 8 "${repository}/bin/virtdev-stop" timeout
   [[ -e "${SYSTEMCTL_STOP_FILE}" && "$(< "${SYSTEMCTL_STATE_FILE}")" == inactive ]]
