@@ -12,14 +12,12 @@ readonly machine_target_missing=3
 
 VIRTDEV_MACHINE_NAME=''
 VIRTDEV_MACHINE_UNIT=''
-VIRTDEV_MACHINE_DATA_DIR=''
 VIRTDEV_MACHINE_RUNTIME_DIR=''
 VIRTDEV_MACHINE_ERROR=''
 
 machine_target_resolve() {
   VIRTDEV_MACHINE_NAME=''
   VIRTDEV_MACHINE_UNIT=''
-  VIRTDEV_MACHINE_DATA_DIR=''
   VIRTDEV_MACHINE_RUNTIME_DIR=''
   VIRTDEV_MACHINE_ERROR=''
 
@@ -33,16 +31,17 @@ machine_target_resolve() {
     VIRTDEV_MACHINE_ERROR=reserved-target
     return "${machine_target_invalid}"
   fi
-  VIRTDEV_MACHINE_DATA_DIR="${VIRTDEV_HOME}/projects/${name}"
-  VIRTDEV_MACHINE_RUNTIME_DIR="${VIRTDEV_MACHINE_DATA_DIR}"
+  VIRTDEV_MACHINE_RUNTIME_DIR="${VIRTDEV_HOME}/projects/${name}"
   VIRTDEV_MACHINE_NAME="${name}"
   VIRTDEV_MACHINE_UNIT="virtdev-${name}"
 }
 
 machine_target_require() {
   machine_target_resolve "$@" || return $?
-  if [[ -d "${VIRTDEV_MACHINE_DATA_DIR}" \
-      && ! -L "${VIRTDEV_MACHINE_DATA_DIR}" ]]; then
+  # Check the final component before resolving aliases in the store path.
+  local path="${VIRTDEV_MACHINE_RUNTIME_DIR}"
+  if [[ -d "${path}" && ! -L "${path}" ]] \
+      && VIRTDEV_MACHINE_RUNTIME_DIR="$(realpath -e -- "${path}")"; then
     return 0
   fi
   VIRTDEV_MACHINE_ERROR=missing

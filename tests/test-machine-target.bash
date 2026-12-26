@@ -19,11 +19,18 @@ import machine project
 
 machine_target_require probe
 if [[ "${VIRTDEV_MACHINE_UNIT}" != virtdev-probe \
-      || "${VIRTDEV_MACHINE_DATA_DIR}" != "${VIRTDEV_HOME}/projects/probe" \
       || "${VIRTDEV_MACHINE_RUNTIME_DIR}" != "${VIRTDEV_HOME}/projects/probe" ]]; then
   printf 'ordinary project descriptor is inconsistent\n' >&2
   exit 1
 fi
+
+# Clients must use the same short socket paths as the service.
+(
+  alias_home="${test_tmp}/$(printf '%120s' '' | tr ' ' x)"
+  ln -s "${VIRTDEV_HOME}" "${alias_home}"
+  VIRTDEV_HOME="${alias_home}" machine_target_require probe
+  [[ "${VIRTDEV_MACHINE_RUNTIME_DIR}" == "$(realpath -e "${VIRTDEV_HOME}/projects/probe")" ]]
+)
 
 expect_missing_path_resource() {
   local -r target="${1}" resource="${2}"
