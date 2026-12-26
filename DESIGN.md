@@ -124,7 +124,8 @@ exchange would reverse a successful first exchange.
 If recovery cannot match the identities, preserve **both directories and
 the record**. A stage without a record can be unfinished work. Verify
 all relevant processes and mounts are gone, inspect its contents and set
-it aside before retrying. Do not use `nuke` to recover a partial store.
+it aside before retrying. A `.draft` is an incomplete journal from
+before publication. Set it aside with any unfinished stage. Do not use `nuke` to recover a partial store.
 For installer interruption inspect `installation-stage` and the final VM
 directory. For a failed transfer inspect the target and the reported
 `.virtdev-transfer.*` directory in its parent. Downloads never displace

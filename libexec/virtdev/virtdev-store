@@ -248,7 +248,15 @@ def commit(target, *, replace=False, delete=False):
     after = identity(stage)
     require((before is not None) == (replace or delete) and delete == (after is None),
             f"Incorrect publication state for {target}")
-    write(record, json.dumps([before, after]).encode())
+    # Only a complete, flushed record can authorize publication. The store
+    # lock protects this rename and the publisher syncs the parent before use.
+    draft = record.with_suffix(".draft")
+    require(not obj(draft), f"Interrupted journal write. Inspect {draft} before retrying.")
+    try:
+        write(draft, json.dumps([before, after]).encode())
+        draft.rename(record)
+    finally:
+        draft.unlink(missing_ok=True)
     try:
         if delete:
             publish("noreplace", target, stage)
@@ -268,11 +276,11 @@ def staging(target, *, replace=False):
     stage.mkdir()
     try:
         yield stage
+        commit(target, replace=replace)
     except BaseException:
-        if not obj(record):
+        if not obj(record) and obj(stage):
             remove(stage)
         raise
-    commit(target, replace=replace)
 
 
 def check_layout(folder, *, archive=False, discard=False):

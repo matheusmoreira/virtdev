@@ -274,6 +274,38 @@ class Store(unittest.TestCase):
         self.cli("restore", "demo", date)
         read(self.disk, 33)
 
+    def test_short_journal_write(self):
+        import resource
+
+        def limit_writes():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8, 8))
+
+        # The disk operation must not start when the journal cannot fit.
+        result = subprocess.run([STORE, self.home, "destroy", "demo"], capture_output=True,
+                                preexec_fn=limit_writes)
+        self.assertNotEqual(result.returncode, 0)
+        for suffix in ["draft", "pending", "stage"]:
+            self.assertFalse((self.vm.parent / f".demo.{suffix}").exists())
+        self.call("start", "demo")
+        read(self.disk, 33)
+
+    def test_ambiguous_recovery(self):
+        date = self.capture()
+        fill(self.disk, 77)
+        self.call("restore", "demo", date, "replace", failure="Publication uncertain",
+                  LD_PRELOAD=self.fault("sync-fail"))
+        displaced = self.vm.parent / ".demo.stage"
+        journal = self.vm.parent / ".demo.pending"
+        original = self.vm.parent / "original"
+        displaced.rename(original)
+        displaced.mkdir()
+        before = journal.read_bytes()
+        self.call("start", "demo", failure="Ambiguous publication")
+        self.assertEqual(journal.read_bytes(), before)
+        self.assertTrue(displaced.is_dir())
+        read(original / "system.qcow2", 77)
+        read(self.disk, 33)
+
     def test_interrupted_restore(self):
         date = self.capture()
         fill(self.disk, 88)
