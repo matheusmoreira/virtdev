@@ -92,7 +92,7 @@ if [[ " $* " == *" show "* ]]; then
     printf '%s\n' "${SYSTEMCTL_MAIN_PID:-0}"
   elif (( systemctl_wants_control_group )); then
     printf '%s\n' "${SYSTEMCTL_CONTROL_GROUP:-/user.slice/virtdev.slice/virtdev-probe.service}"
-  elif (( systemctl_wants_slice )); then
+  elif (( systemctl_wants_slice && ! systemctl_wants_id )); then
     printf '%s\n' "${SYSTEMCTL_SLICE:-virtdev-none.slice}"
   elif (( systemctl_wants_id && systemctl_wants_active_state )); then
     for systemctl_arg in "$@"; do
@@ -110,8 +110,8 @@ if [[ " $* " == *" show "* ]]; then
           fi
         done < "${SYSTEMCTL_STATE_MAP_FILE}"
       fi
-      printf 'Id=%s\nActiveState=%s\nDescription=%s\n\n' \
-        "${systemctl_unit}" "${systemctl_unit_state}" "$(show_description "${systemctl_unit%.service}")"
+      printf 'Id=%s\nActiveState=%s\nSlice=%s\nDescription=%s\n\n' \
+        "${systemctl_unit}" "${systemctl_unit_state}" "${SYSTEMCTL_SLICE:-virtdev-none.slice}" "$(show_description "${systemctl_unit%.service}")"
     done
   else
     printf '%s\n' "${state}"

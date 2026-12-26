@@ -159,7 +159,7 @@ network_zones_active() {
   return 0
 }
 
-# Slices retain zone names for display and rebuilds. Admission lives entirely
+# Slices retain zone names for display. Admission lives entirely
 # in each backend; a slice supplies no network authority.
 network_slice_for() {
   local -r zone="${1:?network_slice_for: zone required}"
@@ -179,37 +179,4 @@ network_zone_from_slice() {
 
 network_zone_of_slice() {
   network_zone_from_slice "${1:-}" || printf 'none\n'
-}
-
-network_slice_of_unit() {
-  local -r unit="${1:?network_slice_of_unit: unit required}"
-  systemctl --user show -p Slice --value "${unit}" 2>/dev/null || true
-}
-
-network_zone_of_unit() {
-  local -r unit="${1:?network_zone_of_unit: unit required}"
-  network_zone_of_slice "$(network_slice_of_unit "${unit}")"
-}
-
-network_zone_to_restore() {
-  network_zone_from_slice "${1:-}" || return 0
-}
-
-network_running_machine_units() {
-  local -a _run=("$@")
-  [[ "${#_run[@]}" -gt 0 ]] || return 0
-  local raw
-  raw="$("${_run[@]}" list-units --all --plain --no-legend 'virtdev-*.service' 2>/dev/null)" \
-    || return 1
-  local _frmu_unit _frmu_state
-  while IFS= read -r _frmu_unit; do
-    [[ -n "${_frmu_unit}" ]] || continue
-    [[ "${_frmu_unit}" == virtdev-firewall-pin@* ]] && continue
-    _frmu_state="$("${_run[@]}" show "${_frmu_unit}" -p ActiveState --value 2>/dev/null || true)"
-    case "${_frmu_state}" in
-      inactive|failed) ;;
-      *) printf '%s\n' "${_frmu_unit}" ;;  # active/activating/deactivating/… or unknown → alive
-    esac
-  done < <(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /\.service$/) { print $i; break } }' <<<"${raw}")
-  return 0
 }

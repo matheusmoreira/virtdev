@@ -53,13 +53,11 @@ for definition in missing invalid; do
   [[ "${definition}" != invalid ]] || printf 'base invalid\n' > "${zone_file}"
   for slice in virtdevnet-dev.slice virtdev-dev.slice; do
     [[ "$(network_zone_of_slice "${slice}")" == dev ]]
-    [[ "$(network_zone_to_restore "${slice}")" == dev ]]
   done
   [[ "$(network_zone_default demo)" == full ]]
   if network_zone_valid dev; then exit 1; fi
 done
 for slice in app.slice virtdevnet-.slice virtdevnet-bad.name.slice virtdevnet-dev.slice.extra; do
   [[ "$(network_zone_of_slice "${slice}")" == none ]]
-  [[ -z "$(network_zone_to_restore "${slice}")" ]]
 done
 printf 'ok - recorded launch zone survives mutable configuration without selecting a default\n'

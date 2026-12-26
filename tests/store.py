@@ -127,6 +127,8 @@ class Store(unittest.TestCase):
             self.assertNotIn("2222", self.cli("list", **env))
             env["VIRTDEV_HOME"] = str(alternate if owner == self.home else owner)
             self.assertEqual(self.cli("port", "demo", **env), "2222")
+            row = self.cli("list", SYSTEMCTL_SLICE="virtdevnet-wan.slice", **env).splitlines()[-1]
+            self.assertEqual(row.split(), ["demo", "2222", "running", "wan"])
             (owner / "projects/demo/port").write_text("2223\n")
             self.assertEqual(self.cli("status", "demo", **env), "running-offline")
             self.cli("port", "demo", ok=False, **env)
