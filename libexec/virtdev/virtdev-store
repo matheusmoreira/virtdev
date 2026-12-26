@@ -1,0 +1,508 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Private offline storage operations. The CLI owns the store and VM locks."""
+import contextlib
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import uuid
+
+TOOLS = Path(__file__).resolve().parent
+DISKS = ("system.qcow2", "home.qcow2")
+KEYS = ("host_key", "host_key.pub", "known_hosts")
+METADATA = ("nvram", "guest-contract", *("ssh-host/" + key for key in KEYS))
+FILES = (*DISKS, *METADATA)
+CONTRACT = b"ssh-host-identity=1\n"
+DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9]{2}-[0-9]{2}-[0-9]{2}"
+MAX_DEPTH = 32
+RUNTIME = set("""monitor.sock console.sock network.sock qmp.sock passt.sock port port.tmp
+    launch.phase launch.phase.tmp network.state network.state.tmp qemu.state qemu.state.tmp
+    network.owner network.stopped network.stopped.tmp""".split())
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def run(*args, output=False):
+    # Keep the caller's locks alive if this process dies before its child.
+    return subprocess.run(args, stdout=subprocess.PIPE if output else None,
+                          check=True, close_fds=False).stdout
+
+
+def obj(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def directory(path):
+    require(stat.S_ISDIR(path.lstat().st_mode), f"Expected a directory: {path}")
+    return path
+
+
+def regular(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+            f"Expected a private regular file: {path}")
+    return info
+
+
+def small(path):
+    require(regular(path).st_size <= 16384, f"Oversize metadata: {path}")
+    return path.read_bytes()
+
+
+def write(path, data):
+    with path.open("xb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
+def sync(path):
+    run("sync", "-f", "--", path)
+
+
+def check_name(name):
+    require(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name) and
+            name not in {"base", "maintenance", "firewall"}, f"Invalid VM name: {name}")
+
+
+def check_date(date):
+    require(re.fullmatch(DATE, date), f"Expected YYYY-MM-DD/HH-MM-SS: {date}")
+    datetime.datetime.strptime(date, "%Y-%m-%d/%H-%M-%S")
+
+
+def check_store(home, *, initialize=False, archive=True):
+    directory(home)
+    for old in ("move.transaction", "maintenance", "installation", "system"):
+        require(not obj(home / old), f"Legacy state at {home / old}. Preserve it with the previous tools.")
+    projects, archives = home / "projects", home / "archives"
+    marker = home / ".virtdev-store"
+    if initialize and not obj(marker):
+        require(not obj(archives) and not obj(home / "backups") and
+                (not obj(projects) or not any(directory(projects).iterdir())),
+                "Unrecognized or legacy store. Preserve it and use a separate new store.")
+        projects.mkdir(exist_ok=True)
+        archives.mkdir()
+        token = ("v1 " + uuid.uuid4().hex + "\n").encode()
+        write(archives / ".id", token)
+        write(marker, token)
+        sync(home)
+    require(obj(marker), f"No standalone store in {home}. Use the previous tools for legacy data.")
+    token = small(marker)
+    require(re.fullmatch(rb"v1 [0-9a-f]{32}\n", token), f"Invalid store identity: {marker}")
+    directory(projects)
+    if archive:
+        require(small(directory(archives) / ".id") == token,
+                f"Wrong archive at {archives}. Reconnect the matching archive.")
+
+
+def key_state(folder, name, create=False):
+    keys = folder / "ssh-host"
+    key = keys / "host_key"
+    if create:
+        keys.mkdir(mode=0o700)
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", key)
+        public = run("ssh-keygen", "-y", "-P", "", "-f", key, output=True)
+        (keys / "host_key.pub").write_bytes(public)
+        write(keys / "known_hosts", f"virtdev-{name} ".encode() + public)
+    require(directory(keys).stat().st_mode & 0o777 == 0o700 and
+            {p.name for p in keys.iterdir()} == set(KEYS), f"Invalid identity directory: {keys}")
+    require(regular(key).st_mode & 0o777 in (0o600, 0o400) and 0 < key.stat().st_size <= 16384,
+            f"Invalid private key file: {key}")
+    public = run("ssh-keygen", "-y", "-P", "", "-f", key, output=True)
+    require(public.startswith(b"ssh-ed25519 ") and public == small(keys / "host_key.pub") and
+            small(keys / "known_hosts") == f"virtdev-{name} ".encode() + public,
+            f"SSH identity mismatch for {name} in {folder}")
+
+
+def disk_size(path, backing=None, *, check=True):
+    regular(path)
+    info = json.loads(run("qemu-img", "info", "-f", "qcow2", "--output=json", path, output=True))
+    size = info["virtual-size"]
+    require(info["format"] == "qcow2" and size > 0 and
+            info.get("backing-filename") == backing and
+            (not backing or info.get("backing-filename-format") == "qcow2") and
+            not info.get("format-specific", {}).get("data", {}).get("data-file") and
+            not info.get("snapshots"), f"Unsupported disk or unexpected dependency: {path}")
+    if check:
+        run("qemu-img", "check", "-q", "-f", "qcow2", path)
+    return size
+
+
+def vm(folder, name, *, check=True):
+    directory(folder)
+    require(small(folder / "guest-contract") == CONTRACT, f"Incompatible guest: {folder}")
+    require(regular(folder / "nvram").st_size > 0, f"Empty NVRAM: {folder}")
+    key_state(folder, name)
+    sizes = {}
+    for disk in DISKS:
+        sizes[disk] = disk_size(folder / disk, check=check)
+    for entry in (*DISKS, "nvram"):
+        require(os.access(folder / entry, os.W_OK), f"Read-only working file: {folder / entry}")
+    return sizes
+
+
+def verify_stage(stage, name):
+    require({p.name for p in stage.iterdir()} == {*DISKS, "nvram", "guest-contract", "ssh-host"},
+            f"Unexpected staged files: {stage}")
+    return vm(stage, name)
+
+
+def copy_file(src, dest):
+    regular(src)
+    run("cp", "--reflink=auto", "--", src, dest)
+    regular(dest)
+    require(not src.samefile(dest), f"Shared writable file: {dest}")
+
+
+def compare(src, dest, expected_size, backing=None):
+    require(disk_size(dest, backing) == expected_size, f"Virtual size mismatch: {dest}")
+    run("qemu-img", "compare", "-q", "-f", "qcow2", "-F", "qcow2", src, dest)
+
+
+def copy_metadata(src, dest, *, clone=False):
+    if not clone:
+        (dest / "ssh-host").mkdir()
+    for member in METADATA:
+        if clone and member.startswith("ssh-host/"):
+            continue
+        copy_file(src / member, dest / member)
+        run("cmp", "-s", "--", src / member, dest / member)
+
+
+def remove(path):
+    run(TOOLS / "virtdev-remove-tree", path)
+
+
+def publish(mode, source, target):
+    run(TOOLS / "virtdev-publish", mode, source, target)
+
+
+def identity(path):
+    entry = obj(path)
+    if entry is None:
+        return None
+    directory(path)
+    return [entry.st_dev, entry.st_ino]
+
+
+# A journal outlives the rename and the cleanup. Never retry an exchange.
+# Only the exact old or new layout can be reconciled by a subsequent caller.
+def artifacts(target):
+    return (target.with_name("." + target.name + ".stage"),
+            target.with_name("." + target.name + ".pending"))
+
+
+def finish(target, *, recovering=False):
+    stage, record = artifacts(target)
+    before, after = json.loads(small(record))
+    old, new = identity(target), identity(stage)
+    if old == after and new in (before, None):
+        result = "committed"
+    elif old == before and new in (after, None):
+        result = "unchanged"
+    else:
+        raise ValueError(f"Ambiguous publication. Preserve {target}, {stage} and {record} for inspection.")
+    # Even a committed rename must be durable before discarding either copy.
+    sync(target.parent)
+    if new is not None:
+        remove(stage)
+        sync(target.parent)
+    record.unlink()
+    sync(target.parent)
+    if recovering:
+        raise ValueError(f"Reconciled interrupted operation at {target}: {result}. Inspect before retrying.")
+
+
+def pending(target):
+    stage, record = artifacts(target)
+    if obj(record):
+        finish(target, recovering=True)
+    require(not obj(stage), f"Interrupted staging. Inspect and set aside {stage} before retrying.")
+
+
+def commit(target, *, replace=False, delete=False):
+    stage, record = artifacts(target)
+    before = identity(target)
+    after = identity(stage)
+    require((before is not None) == (replace or delete) and delete == (after is None),
+            f"Incorrect publication state for {target}")
+    write(record, json.dumps([before, after]).encode())
+    try:
+        if delete:
+            publish("noreplace", target, stage)
+        else:
+            publish("exchange" if before else "noreplace", stage, target)
+        finish(target)
+    except (OSError, subprocess.CalledProcessError):
+        print(f"Publication uncertain. Preserve {target}, {stage} and {record}. Inspect before retrying.",
+              file=sys.stderr)
+        raise
+
+
+@contextlib.contextmanager
+def staging(target, *, replace=False):
+    pending(target)
+    stage, record = artifacts(target)
+    stage.mkdir()
+    try:
+        yield stage
+    except BaseException:
+        if not obj(record):
+            remove(stage)
+        raise
+    commit(target, replace=replace)
+
+
+def check_project(target):
+    pending(target)
+    if obj(target):
+        directory(target)
+        for path in target.iterdir():
+            require(path.name in {*DISKS, "nvram", "guest-contract", "ssh-host"} or
+                    path.name in RUNTIME, f"Unknown or legacy project state. Preserve {path}.")
+
+
+def clone(src, target):
+    check_project(src)
+    sizes = vm(src, src.name)
+    with staging(target) as stage:
+        for disk in DISKS:
+            copy_file(src / disk, stage / disk)
+            compare(src / disk, stage / disk, sizes[disk])
+        copy_metadata(src, stage, clone=True)
+        key_state(stage, target.name, create=True)
+        verify_stage(stage, target.name)
+
+
+def digest(path):
+    regular(path)
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+def parent_path(date, parent, disk):
+    if parent is not None:
+        return os.path.relpath(f"{parent}/{disk}", date)
+
+
+def record_point(stage, name, date, sizes, parent=None, capture_id=None):
+    record = {
+        "version": 1, "name": name, "date": date, "id": capture_id or uuid.uuid4().hex,
+        "parent": parent["date"] if parent else None, "parent_id": parent["id"] if parent else None,
+        "sizes": sizes, "sha256": {key: digest(stage / key) for key in FILES},
+    }
+    write(stage / "point.json", json.dumps(record, sort_keys=True).encode() + b"\n")
+
+
+def read_point(history, date):
+    check_date(date)
+    path = directory(directory(history / date[:10]) / date[11:])
+    record = json.loads(small(path / "point.json"))
+    require(record["version"] == 1 and record["name"] == history.name and record["date"] == date
+            and re.fullmatch("[0-9a-f]{32}", record["id"])
+            and set(record["sizes"]) == set(DISKS) and set(record["sha256"]) == set(FILES),
+            f"Invalid archive record: {path}")
+    parent = record["parent"]
+    if parent is not None:
+        check_date(parent)
+        require(parent < date and record["parent_id"], f"Invalid parent of {date}")
+    else:
+        require(record["parent_id"] is None, f"Unexpected parent ID at {date}")
+    return record
+
+
+def inventory(history):
+    # Never infer availability from a filtered list of valid-looking dates.
+    if not obj(history):
+        return {}
+    records = {}
+    for day in sorted(directory(history).iterdir()):
+        check_date(day.name + "/00-00-00")
+        for entry in directory(day).iterdir():
+            match = re.fullmatch(r"\.([0-9]{2}-[0-9]{2}-[0-9]{2})\.pending", entry.name)
+            if match:
+                finish(day / match[1], recovering=True)
+        for entry in sorted(day.iterdir()):
+            date = f"{day.name}/{entry.name}"
+            records[date] = read_point(history, date)
+    return records
+
+
+def check_edges(history, record, *, contents):
+    date = record["date"]
+    folder = history / date
+    require({p.name for p in folder.iterdir()} ==
+            {*DISKS, "nvram", "guest-contract", "ssh-host", "point.json"},
+            f"Unexpected archive members at {date}")
+    if contents:
+        directory(folder / "ssh-host")
+        for key in FILES:
+            require(digest(folder / key) == record["sha256"][key],
+                    f"Archive checksum mismatch: {date}/{key}")
+        key_state(folder, history.name)
+        require(small(folder / "guest-contract") == CONTRACT and regular(folder / "nvram").st_size,
+                f"Incomplete VM state at {date}")
+    for disk in DISKS:
+        expected = parent_path(date, record["parent"], disk)
+        size = disk_size(folder / disk, expected, check=contents)
+        require(size == record["sizes"][disk], f"Wrong virtual size: {folder / disk}")
+
+
+def chain(history, date):
+    # Follow only recorded, strictly older dates. Check the actual qcow2
+    # edges of each ancestor before reading through it from a child.
+    points = []
+    while date:
+        require(len(points) < MAX_DEPTH, f"Archive exceeds {MAX_DEPTH} images per chain")
+        pending(history / date)
+        record = read_point(history, date)
+        if points:
+            require(record["id"] == points[-1]["parent_id"], f"Parent changed: {date}")
+        points.append(record)
+        date = record["parent"]
+    for point in reversed(points):
+        check_edges(history, point, contents=True)
+    return points
+
+
+def capture(history, source, mode):
+    check_project(source)
+    sizes = vm(source, source.name)
+    records = inventory(history)
+    parent = None
+    if records and mode != "full":
+        choices = [d for d, point in records.items() if mode == "incremental" or not point["parent"]]
+        require(choices, "Missing full backup")
+        points = chain(history, max(choices))
+        require(len(points) < MAX_DEPTH, "Chain limit reached. Use --full or --flatten.")
+        parent = points[0]
+    date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d/%H-%M-%S")
+    require(not records or date > max(records), "UTC clock has not advanced past the latest backup. Retry later.")
+    history.mkdir(exist_ok=True)
+    target = history / date
+    target.parent.mkdir(exist_ok=True)
+    with staging(target) as stage:
+        for disk in DISKS:
+            src, dest = source / disk, stage / disk
+            backing = None
+            if parent:
+                backing = parent_path(date, parent["date"], disk)
+                # Safe rebase copies the sectors which differ from the parent.
+                run("qemu-img", "create", "-q", "-f", "qcow2", "-B", "qcow2", "-b", src, dest)
+                run("qemu-img", "rebase", "-q", "-f", "qcow2", "-B", "qcow2", "-b", backing, dest)
+            else:
+                convert(src, dest)
+            compare(src, dest, sizes[disk], backing)
+        copy_metadata(source, stage)
+        record_point(stage, history.name, date, sizes, parent)
+    print(date)
+
+
+def convert(src, dest):
+    run("qemu-img", "convert", "-f", "qcow2", "-O", "qcow2", src, dest)
+
+
+def materialize(history, date, target, *, flatten=False, replace=False):
+    require(obj(history), f"No archive for {history.name}")
+    directory(history)
+    check_date(date)
+    pending(target)
+    exists = obj(target) is not None
+    if not flatten:
+        check_project(target)
+        require(not exists or replace, f"VM already exists: {target}. Use --replace to discard it.")
+    point = chain(history, date)[0]
+    if flatten and not point["parent"]:
+        print(f"{date} is already full", file=sys.stderr)
+        return
+    source = history / date
+    with staging(target, replace=exists) as stage:
+        for disk in DISKS:
+            convert(source / disk, stage / disk)
+            compare(source / disk, stage / disk, point["sizes"][disk])
+        copy_metadata(source, stage)
+        verify_stage(stage, history.name)
+        if flatten:
+            record_point(stage, history.name, date, point["sizes"], capture_id=point["id"])
+
+
+def delete_point(history, date):
+    records = inventory(history)
+    require(date in records, f"Unknown backup: {date}")
+    for point in records.values():
+        parent = point["parent"]
+        require(parent is None or (parent in records and records[parent]["id"] == point["parent_id"]),
+                f"Incomplete dependency data: {point['date']}")
+        check_edges(history, point, contents=False)
+    children = [d for d, point in records.items() if point["parent"] == date]
+    require(not children, "Required by: " + ", ".join(children))
+    commit(history / date, delete=True)
+
+
+def available(target, history):
+    pending(target)
+    require(not obj(target), f"VM already exists: {target}")
+    require(not inventory(history), f"Backups reserve {target.name}. Restore a date or delete the history.")
+
+
+def main(home, action, name, *args):
+    check_name(name)
+    home = Path(home).resolve(strict=True)
+    target = home / "projects" / name
+    history = home / "archives" / name
+    if action == "identity":
+        key_state(directory(target), name)
+        return
+    check_store(home, initialize=action == "admit", archive=action != "start")
+    if action in {"admit", "install", "clone"}:
+        available(target, history)
+        if action == "install":
+            stage = directory(home / "installation-stage")
+            key_state(stage, name, create=True)
+            verify_stage(stage, name)
+            publish("noreplace", stage, target)
+        elif action == "clone":
+            check_name(args[0])
+            clone(home / "projects" / args[0], target)
+    elif action == "start":
+        check_project(target)
+        vm(target, name, check=False)
+    elif action == "destroy":
+        check_project(target)
+        inventory(history)
+        commit(target, delete=True)
+    elif action == "list":
+        for date, record in inventory(history).items():
+            print(date, record["parent"] or "full", sep="\t")
+    elif action == "delete":
+        check_date(args[0])
+        delete_point(history, args[0])
+    elif action == "flatten":
+        check_date(args[0])
+        materialize(history, args[0], history / args[0], flatten=True)
+    elif action == "restore":
+        materialize(history, args[0], target, replace=args[1] == "replace")
+    elif action in {"incremental", "differential", "full"}:
+        capture(history, target, action)
+    else:
+        raise ValueError(f"Unknown storage operation: {action}")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    try:
+        main(*sys.argv[1:])
+    except (ValueError, TypeError, IndexError, KeyError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"virtdev storage: {exc}")
