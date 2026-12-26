@@ -5,6 +5,11 @@ set -euo pipefail
 # Names are global to a login, even with a private store lock directory.
 # Give fixtures their own unit locks while retaining the test manager.
 if [[ "${1:-}" != --private-runtime ]]; then
+  # This mount and the nested mount tests both hide the login tree.
+  if [[ "$(realpath -m -- "${TMPDIR:-/tmp}")/" == /run/user/* ]]; then
+    printf >&2 'Set TMPDIR to a short executable scratch path outside /run/user for make check.\n'
+    exit 1
+  fi
   runtime="/run/user/${EUID}"
   exec bwrap --dev-bind / / --tmpfs /run/user --perms 0700 --dir "${runtime}" \
     --bind-try "${runtime}/bus" "${runtime}/bus" \

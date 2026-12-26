@@ -22,7 +22,9 @@ against the sibling liblinux checkout. Use the revision pinned by
 `packaging/arch/PKGBUILD`. Build and verify as your regular user.
 For `make check`, install ShellCheck, rsync and bubblewrap. Run the suite
 in a systemd user session with unified cgroup v2 and unprivileged user
-namespaces enabled. The suite uses private VM locks and temporary user units.
+namespaces enabled. Use a short executable `TMPDIR` outside `/run/user`.
+The suite isolates VM locks by mounting a private login tree. It uses
+temporary user units.
 
 ```bash
 make
