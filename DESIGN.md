@@ -195,12 +195,11 @@ the destination incrementally.
 | `mount` | Mount checks and bounded deletion |
 | `network` | Zone configuration and backend arguments |
 | `port` | Port selection and endpoint verification |
-| `project` | VM enumeration and state queries |
+| `project` | VM enumeration and directory checks |
 | `qemu` | QEMU, NIC and firmware arguments |
 | `qmp` | Launch and GPU queries |
 | `runtime` | Runtime paths and live process identities |
 | `ssh` | Login keys, SSH policy, polling and rsync adapter |
-| `stop-result` | Runtime cleanup exit code |
 | `store` | Offline preconditions and storage helper dispatch |
 | `terminal` | Output styling |
 | `trigger` | Hook order and supervision |

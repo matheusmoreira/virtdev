@@ -4,13 +4,14 @@
 # virtdev-stop <project>
 #
 # The service stop hook handles ACPI once, including stops outside this CLI.
+# Exit 7 means shutdown completed but runtime cleanup needs another attempt.
 
 set -euo pipefail
 
 # shellcheck disable=SC1090,SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../lib/virtdev/import"
 
-import error validate lock arguments terminal machine runtime lifecycle integer stop-result
+import error validate lock arguments terminal machine runtime lifecycle integer
 
 : "${VIRTDEV_HOME:="${XDG_DATA_HOME:-${HOME}/.local/share}/virtdev"}"
 : "${VIRTDEV_STOP_TIMEOUT:=60}"
@@ -64,7 +65,7 @@ stop_finalize() {
   # Full teardown: sockets + the port running-signal (lib/virtdev/runtime).
   lifecycle_clean_unowned "${project_directory}" || cleanup_status=$?
   if (( cleanup_status != lifecycle_stop_clean )); then
-    error "${stop_result_cleanup_incomplete}" <<MESSAGE
+    error 7 <<MESSAGE
 Virtual machine is stopped, but runtime cleanup is incomplete: ${project}
 Inspect remaining artifacts under: ${project_directory}
 After correcting the unsafe artifact, retry: virtdev-stop -- ${project}
