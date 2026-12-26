@@ -31,7 +31,8 @@ case "${QEMU_TEST_MODE:-stuck}" in
     done
     ;;
   slow-term)
-    trap 'printf "terminated\n" > "${QEMU_TERM_FILE:?}"; sleep "${QEMU_TERM_DELAY:-1}"; exit 0' TERM
+    # Do not leave a grandchild holding inherited locks after escalation.
+    trap 'printf "terminated\n" > "${QEMU_TERM_FILE:?}"; exec sleep "${QEMU_TERM_DELAY:-1}"' TERM
     while :; do
       sleep 1
     done
