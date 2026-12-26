@@ -57,7 +57,9 @@ virtdev stop work
 to select custom media. Use the current profile so the guest accepts a
 host-supplied server identity. Choose 1–64 ASCII letters, digits, underscores
 or hyphens. `base`, `maintenance` and `firewall` remain reserved. Use
-`--` before positional names that start with a hyphen.
+`--` before positional names that start with a hyphen. The full path
+`STORE/projects/NAME/network.sock` must fit in 107 bytes after resolving
+the store root. Use a shorter name or store path if needed.
 
 ### Templates and updates
 

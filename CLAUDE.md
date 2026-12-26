@@ -66,7 +66,7 @@ Same error → same code, everywhere:
 | 83 | network backend binary not found | private `virtdev-netexec` shim |
 | 84 | network backend failed to initialise | private `virtdev-netexec` shim |
 | 86 | QEMU command not found (pre-flight before exec) | private `virtdev-netexec` shim |
-| 87 | no port assigned (virtual machine not running) | `port_require` |
+| 87 | no assigned port or offline SSH backend | `port_require`, `port_require_live` |
 | 103 | guest SSH host identity missing, corrupt, or unpublished | `ssh_host_identity_*` |
 | 104 | guest SSH transport marker missing or incompatible | `ssh_guest_contract_require` |
 | 105 | SSH config contains a forbidden client-identity directive | `ssh_config_require_safe` |

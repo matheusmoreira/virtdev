@@ -325,8 +325,10 @@ the installed shared SSH transport. The option accepts 0–600 seconds and
 defaults to 0. The guest verification deadline grows with the requested wait.
 Run again with `python3 -OB` to exercise the optimized interpreter. The
 harness verifies a packet from its controlled TCP connection in the PCAP.
-It launches netexec directly in the private network namespace. The separate
-SSH transport tests exercise the user service and socket handoff.
+It launches netexec directly in the private network namespace without the
+SSH proxy. The SSH transport suite tests socket handoff with a local sshd
+and a simulated manager. The separate systemd test runs a real user service
+with a test peer. Live VM acceptance is covered in [Migration](../../MIGRATION.md).
 
 Allow space for a 512 MiB guest plus QEMU and archive construction. Use one
 vCPU. The fixture requires matching installed kernel/virtio modules, KVM, C

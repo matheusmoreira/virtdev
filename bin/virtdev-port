@@ -20,7 +20,7 @@
 #   4   virtual machine is not running
 #   64  usage error
 #   81  corrupt port file
-#   87  project has no port assigned (virtual machine not running)
+#   87  no assigned port or offline SSH backend
 
 set -euo pipefail
 

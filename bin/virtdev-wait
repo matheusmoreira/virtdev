@@ -23,12 +23,12 @@
 #   3   project not found
 #   6   virtual machine exited before SSH became available
 #   7   timed out waiting for SSH
-#   8   user systemd manager unreachable while waiting
+#   8   manager unreachable, launch changed or endpoint unavailable
 #   64  usage error
 #   77  SSH key not found
 #   78  SSH key permissions too open
 #   81  corrupt port file
-#   87  project has no port assigned (virtual machine not running)
+#   87  no assigned port
 #   103 guest SSH host identity missing or corrupt
 #   104 guest SSH transport marker missing or incompatible
 

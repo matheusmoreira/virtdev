@@ -22,8 +22,13 @@ below is a migration plan. There is no automatic guest upgrader.
 4. Preserve the complete stopped original, including NVRAM, metadata,
    the original disk pair and all backing files. Do not boot it while
    rehearsing the candidate under the same name. If either disk is an
-   overlay, keep its entire backing chain together and flatten into an
-   independent copy before proceeding.
+   overlay, keep its entire backing chain together. Before flattening,
+   use the old tools and records to verify that its generation matches
+   the original base and both backing files contain the exact original
+   data. Paths and generation numbers can be reused after a reseal.
+   Without that evidence, stop and recover the matching base first.
+   Flatten only into an independent copy. Comparing against the same
+   chain cannot detect a stale base.
 
 ## Rehearse on an independent copy
 
@@ -72,6 +77,18 @@ Use a fresh directory so the commands stop if an identity is already present.
 ```
 
 Include only the persistent files in [the layout](DESIGN.md#data-layout).
+Check that the longest socket path fits before publishing. In Bash,
+with the new store and final name selected, run the following check.
+
+```bash
+(
+  set -eu
+  export LC_ALL=C
+  socket="$(realpath -e -- "${VIRTDEV_HOME:?}")/projects/${name:?}/network.sock"
+  (( ${#socket} <= 107 )) || { echo 'Choose a shorter store path' >&2; exit 1; }
+)
+```
+
 Publish the validated candidate under its original name in the new
 store while launchers are quiescent. Preserve any existing working VM
 or saved history at that name. Never overwrite either to make room.

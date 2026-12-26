@@ -39,7 +39,7 @@
 #   78  SSH key permissions too open
 #   80  pre-ssh trigger aborted (from lib/virtdev/trigger)
 #   81  corrupt port file
-#   87  no port assigned (virtual machine not running)
+#   87  no assigned port or offline SSH backend
 #   103 guest SSH host identity missing or corrupt
 #   104 guest SSH transport marker missing or incompatible
 #   105 SSH config contains a forbidden client-identity directive
