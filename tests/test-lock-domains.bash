@@ -84,6 +84,28 @@ start_holder store "${home_a}" "${cache_a}" "${ready}" "${release}"
 try_store "${home_b}" "${cache_a}"
 release_holder "${release}"
 
+# A clone holds both unit names across stores. An operation in the same
+# store cannot change the archive even with a different lock directory.
+start_holder clone "${home_a}" "${cache_a}" "${ready}" "${release}"
+(
+  export VIRTDEV_LOCK_DIRECTORY="${test_tmp}/other-locks"
+  for name in clonefrom cloneto; do
+    status=0
+    VIRTDEV_HOME="${home_b}" "${repository}/bin/virtdev-start" "${name}" \
+      >"${test_tmp}/start" 2>&1 || status=$?
+    (( status == 75 ))
+    grep -Fq "virtdev-${name}" "${test_tmp}/start"
+  done
+  status=0
+  VIRTDEV_HOME="${home_a}" "${repository}/bin/virtdev-backup" \
+    --delete clonefrom 2026-01-01/00-00-00 >"${test_tmp}/delete" 2>&1 || status=$?
+  (( status == 75 ))
+)
+release_holder "${release}"
+VIRTDEV_HOME="${home_b}" VIRTDEV_LOCK_DIRECTORY="${test_tmp}/other-locks" \
+  bash "${fixture}" "${repository}" clone /dev/null -
+printf 'ok - both clone names and archive changes stay serialized across lock roots\n'
+
 real_home="${test_tmp}/canonical/store"
 alias_home="${test_tmp}/store-alias"
 mkdir -p "${real_home}"

@@ -13,6 +13,7 @@ import lock
 
 case "${domain}" in
   store) lock_acquire ;;
+  clone) lock_acquire; lock_machine clonefrom cloneto ;;
   cache) lock_acquire_cache ;;
   *) printf 'unknown lock domain: %s\n' "${domain}" >&2; exit 64 ;;
 esac
