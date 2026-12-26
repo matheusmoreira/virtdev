@@ -425,8 +425,15 @@ mkdir "${fixture_bin}"
 ln -s "${repository}/tests/fixtures/ssh-argv" "${fixture_bin}/ssh"
 export SSH_ARGV_FILE="${test_tmp}/rsync.argv"
 ssh_command=''
+# An adapter launched after the transfer expires must not start SSH.
+ssh_rsync_command ssh_command alpha "${VIRTDEV_SSH_KEY}" 2222 "${BASH_MONOSECONDS}"
+status=0
+PATH="${fixture_bin}:${PATH}" "${repository}/libexec/virtdev/virtdev-rsync-ssh" \
+  dev@127.0.0.1 rsync --server || status=$?
+[[ "${status}" == 124 && ! -e "${SSH_ARGV_FILE}" ]]
+
 ssh_rsync_command ssh_command alpha \
-  "${VIRTDEV_SSH_KEY}" 2222
+  "${VIRTDEV_SSH_KEY}" 2222 "$(( BASH_MONOSECONDS + 10 ))"
 [[ "${ssh_command}" == "\"${repository}/libexec/virtdev/virtdev-rsync-ssh\"" ]]
 PATH="${fixture_bin}:${PATH}" "${repository}/libexec/virtdev/virtdev-rsync-ssh" \
   dev@127.0.0.1 rsync --server 'path with spaces'

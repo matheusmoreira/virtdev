@@ -273,7 +273,7 @@ ssh_remote_command_encode() {
 ssh_rsync_command() {
   local adapter="${virtdev_libexec_directory}/virtdev-rsync-ssh"
   [[ -x "${adapter}" ]] || error 8 <<<"Missing rsync adapter: ${adapter}"
-  export _VIRTDEV_RSYNC_HOME="${VIRTDEV_HOME}"
+  export _VIRTDEV_RSYNC_HOME="${VIRTDEV_HOME}" _VIRTDEV_RSYNC_DEADLINE="${5:?}"
   export _VIRTDEV_RSYNC_PROJECT="$2" _VIRTDEV_RSYNC_KEY="$3" _VIRTDEV_RSYNC_PORT="$4"
   printf -v "$1" '"%s"' "${adapter//\"/\"\"}"
 }

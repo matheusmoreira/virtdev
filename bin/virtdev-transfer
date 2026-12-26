@@ -212,7 +212,7 @@ if (( dest_is_remote )); then
   trap cleanup_upload EXIT
 
   ssh_rsync_command ssh_command "${project}" \
-    "${VIRTDEV_SSH_KEY}" "${port}"
+    "${VIRTDEV_SSH_KEY}" "${port}" "${transfer_deadline}"
   remaining=''
   transfer_remaining remaining
   upload_status=0
@@ -222,6 +222,10 @@ if (( dest_is_remote )); then
         "${remaining}" rsync -a --checksum --quiet -e "${ssh_command}" -- \
         "${src}" "${remote}:${dest#:}" >/dev/null || upload_status=$?
 
+  # rsync can translate an earlier adapter timeout into a protocol error.
+  if (( upload_status != 0 && BASH_MONOSECONDS >= transfer_deadline )); then
+    error 12 <<<'Upload exceeded the transfer deadline'
+  fi
   diagnostic_status=0
   bounded_stderr_emit "${upload_stderr}" \
     "${VIRTDEV_REMOTE_DIAGNOSTIC_MAX_BYTES}" || diagnostic_status=$?

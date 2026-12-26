@@ -109,7 +109,8 @@ done
 
 pid_file="${test_tmp}/rsync.pid"
 status=0
-run_upload VIRTDEV_TRANSFER_TIMEOUT=1 RSYNC_DELAY=5 RSYNC_IGNORE_TERM=1 \
+# Leave a whole second for preflight even when the clock ticks immediately.
+run_upload VIRTDEV_TRANSFER_TIMEOUT=2 RSYNC_DELAY=5 RSYNC_IGNORE_TERM=1 \
   RSYNC_PID_FILE="${pid_file}" > "${test_tmp}/timeout.output" 2>&1 \
   || status=$?
 if (( status != 12 )) || [[ ! -s "${pid_file}" ]] \

@@ -7,7 +7,7 @@ import ssh
 declare -a _virtdev_rsync_ssh_argv=()
 ssh_transport_argv _virtdev_rsync_ssh_argv batch \
   "${_VIRTDEV_RSYNC_PROJECT:?}" "${_VIRTDEV_RSYNC_KEY:?}" \
-  "${_VIRTDEV_RSYNC_PORT:?}" /dev/null
+  "${_VIRTDEV_RSYNC_PORT:?}" /dev/null "${_VIRTDEV_RSYNC_DEADLINE:?}"
 unset _VIRTDEV_RSYNC_HOME _VIRTDEV_RSYNC_PROJECT \
-  _VIRTDEV_RSYNC_KEY _VIRTDEV_RSYNC_PORT
+  _VIRTDEV_RSYNC_KEY _VIRTDEV_RSYNC_PORT _VIRTDEV_RSYNC_DEADLINE
 exec "${_virtdev_rsync_ssh_argv[@]}" "$@"
