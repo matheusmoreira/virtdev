@@ -62,6 +62,7 @@ run_installer() {
   import lock
   lock_acquire_cache
   status=0
+  export VIRTDEV_LOCK_DIRECTORY="${test_tmp}/other-locks"
   run_installer "${test_tmp}/busy-home" stuck /dev/null 0 \
     "${test_tmp}/busy.pid" "${test_tmp}/busy.term" "${test_tmp}/busy.out" 8>&- || status=$?
   [[ "${status}" == 75 && ! -e "${test_tmp}/busy.pid" ]]

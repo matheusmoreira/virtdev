@@ -145,11 +145,12 @@ guest driver compatibility. See [GPU setup](README.md#dedicated-gpu).
 
 The exclusive canonical store lock covers admission through publication.
 Install holds the cache lock from ISO checks through teardown so another
-store cannot delete the shared pacman cache mid-install. Transfer targets
-have separate locks. Lock collisions
-fail immediately with 75. VM operations also take per-user name locks
-under `/run/user/UID/virtdev/units`. This namespace stays fixed across
-store paths and configurable lock directories. Long conversions can
+store cannot delete the shared pacman cache mid-install. The canonical
+cache path selects a lock in `/run/user/UID/virtdev/locks`. VM name
+locks live in `/run/user/UID/virtdev/units`. Both locations stay fixed
+even across different `VIRTDEV_LOCK_DIRECTORY` settings. This setting
+controls store and transfer target locks. Lock collisions fail immediately
+with 75. Long conversions can
 delay unrelated mutations in that store. Observation and SSH sessions
 do not hold the store lock.
 

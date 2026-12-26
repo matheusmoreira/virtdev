@@ -141,7 +141,7 @@ release_holder "${release}"
 
 start_holder cache "${home_a}" "${cache_a}" "${ready}" "${release}"
 status=0
-try_cache "${home_a}" "${cache_a}" >"${test_tmp}/cache" 2>&1 || status=$?
+lock_directory="${test_tmp}/other" try_cache "${home_b}" "${cache_a}" >"${test_tmp}/cache" 2>&1 || status=$?
 (( status == 75 ))
 try_store "${home_a}" "${cache_a}"
 release_holder "${release}"

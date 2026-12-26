@@ -26,7 +26,10 @@ readonly lock_pid_record_max_bytes=11
 
 lock_configured_directory() {
   local directory
-  if [[ -n "${VIRTDEV_LOCK_DIRECTORY:-}" ]]; then
+  # Stores sharing an installer cache must also share its lock.
+  if [[ "${1:-}" == cache ]]; then
+    directory="/run/user/${EUID}/virtdev/locks"
+  elif [[ -n "${VIRTDEV_LOCK_DIRECTORY:-}" ]]; then
     directory="${VIRTDEV_LOCK_DIRECTORY}"
   elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
     directory="${XDG_RUNTIME_DIR}/virtdev/locks"
@@ -38,7 +41,7 @@ lock_configured_directory() {
 
 lock_control_directory() {
   local directory
-  directory="$(lock_configured_directory)" || return 1
+  directory="$(lock_configured_directory "$@")" || return 1
   realpath -m -- "${directory}"
 }
 
@@ -50,7 +53,7 @@ lock_identity_path() {
     || return 1
   digest="${digest%% *}"
   [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || return 1
-  directory="$(lock_control_directory)" || return 1
+  directory="$(lock_control_directory "${domain}")" || return 1
   printf '%s/%s-%s.lock\n' "${directory}" "${domain}" "${digest}"
 }
 
@@ -74,9 +77,9 @@ lock_setup_die() {
 
 lock_prepare_control_directory() {
   local configured directory owner mode
-  configured="$(lock_configured_directory)" \
+  configured="$(lock_configured_directory "$@")" \
     || lock_setup_die 'Cannot resolve the configured virtdev lock directory.'
-  directory="$(lock_control_directory)" \
+  directory="$(lock_control_directory "$@")" \
     || lock_setup_die 'Cannot resolve the virtdev lock directory.'
 
   if [[ -L "${configured}" ]]; then
@@ -215,7 +218,7 @@ lock_acquire_cache() {
     return 0
   fi
 
-  lock_prepare_control_directory
+  lock_prepare_control_directory cache
   lock_prepare_file "${lock_file}"
   if ! exec 8>>"${lock_file}"; then
     lock_setup_die "Cannot open lock file: '${lock_file}'"

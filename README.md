@@ -356,7 +356,7 @@ store at a time.
 | `VIRTDEV_HOME` | `~/.local/share/virtdev` | Store root. Defaults follow XDG_DATA_HOME |
 | `VIRTDEV_SSH_KEY` | `${VIRTDEV_HOME}/ssh/id` | SSH private-key path |
 | `VIRTDEV_CACHE` | `~/.cache/virtdev` | Defaults follow XDG_CACHE_HOME |
-| `VIRTDEV_LOCK_DIRECTORY` | `${XDG_RUNTIME_DIR}/virtdev/locks`, else `${XDG_STATE_HOME:-~/.local/state}/virtdev/locks` | Store, cache and transfer locks. The per-user VM name lock is fixed. |
+| `VIRTDEV_LOCK_DIRECTORY` | `${XDG_RUNTIME_DIR}/virtdev/locks`, else `${XDG_STATE_HOME:-~/.local/state}/virtdev/locks` | Use the same directory for commands sharing a store or transfer target. Cache and VM name locks have fixed per-user locations. |
 | `VIRTDEV_TIMEZONE` | host timezone (UTC fallback) | IANA timezone name |
 | `VIRTDEV_LOCALE` | host locale (`en_US.UTF-8` fallback) | Guest locale |
 | `VIRTDEV_KEYMAP` | host keymap (`us` fallback) | Guest console keymap |
