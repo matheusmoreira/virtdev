@@ -25,16 +25,29 @@ assert_copy() {
   fi
 }
 
-for source in "${repository}"/bin/virtdev "${repository}"/bin/virtdev-*; do
-  assert_copy "${source}" \
-    "${install_root}/opt/virtdev/bin/${source##*/}" 755
+tools="${install_root}/opt/virtdev"
+public=(backup clone console destroy disk gpu inspect install iso key list log
+  monitor nuke path pid port restore ssh start status stop transfer wait)
+private=(archive-gate connect copy-tree inspect-packets net netexec publish
+  remove-tree rsync-ssh stop-acpi store vfio)
+assert_copy "${repository}/bin/virtdev" "${tools}/bin/virtdev" 755
+for command in "${public[@]}"; do
+  assert_copy "${repository}/bin/virtdev-${command}" "${tools}/bin/virtdev-${command}" 755
 done
-
-for source in "${repository}"/libexec/virtdev/*; do
-  [[ -f "${source}" && ! -L "${source}" ]] || continue
-  assert_copy "${source}" \
-    "${install_root}/opt/virtdev/libexec/virtdev/${source##*/}" 755
+for command in "${private[@]}"; do
+  assert_copy "${repository}/libexec/virtdev/virtdev-${command}" \
+    "${tools}/libexec/virtdev/virtdev-${command}" 755
 done
+[[ "$(find "${tools}/bin" -type f | wc -l)" == "$(( ${#public[@]} + 1 ))" ]]
+[[ "$(find "${tools}/libexec/virtdev" -type f | wc -l)" == "${#private[@]}" ]]
+# Never mix legacy writers with new libraries by overwriting a prefix.
+legacy="${test_tmp}/legacy"
+mkdir -p "${legacy}/opt/virtdev/bin"
+echo keep > "${legacy}/opt/virtdev/bin/virtdev-move"
+if make -C "${repository}" DESTDIR="${legacy}" PREFIX=/opt/virtdev install-built \
+    > "${test_tmp}/upgrade" 2>&1; then exit 1; fi
+grep -Fq 'Legacy launcher' "${test_tmp}/upgrade"
+[[ "$(< "${legacy}/opt/virtdev/bin/virtdev-move")" == keep && ! -e "${legacy}/opt/virtdev/lib" ]]
 
 for source in "${repository}"/lib/virtdev/*; do
   assert_copy "${source}" \
@@ -75,7 +88,7 @@ assert_copy "${repository}/man/virtdev-network.7" \
 installed_bin="${install_root}/opt/virtdev/bin"
 PATH="${installed_bin}:/usr/bin" HOME="${test_tmp}" \
   "${installed_bin}/virtdev" --help > "${test_tmp}/help"
-grep -Fqx '  create' "${test_tmp}/help"
+grep -Fqx '  clone' "${test_tmp}/help"
 grep -Fqx '  gpu' "${test_tmp}/help"
 "${installed_bin}/virtdev" help gpu > "${test_tmp}/gpu-help"
 grep -Fq 'check|template|status' "${test_tmp}/gpu-help"

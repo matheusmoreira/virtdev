@@ -79,6 +79,15 @@ man/%: man/%.scd
 	$(SCDOC) < $< > $@
 
 install: all
+
+# For an already built tree, sudo make install-built only copies files.
+install install-built:
+	@set -e; for name in create detach generation maintain move recreate seal stale upgrade; do \
+		path="$(DESTDIR)$(bindir)/virtdev-$$name"; \
+		if test -e "$$path" || test -L "$$path"; then \
+			echo "Legacy launcher $$path found. Preserve the old release and install in a separate prefix." >&2; exit 1; \
+		fi; \
+	done
 	install -d "$(DESTDIR)$(bindir)" "$(DESTDIR)$(libdir)" \
 		"$(DESTDIR)$(libexecdir)" "$(DESTDIR)$(profiledir)"
 	install -m 0755 $(scripts) "$(DESTDIR)$(bindir)"
@@ -117,4 +126,4 @@ check: $(compiled_helpers) $(network_helper) $(inspection_helper)
 	$(CARGO) test --manifest-path network/Cargo.toml --target-dir network/target --workspace --features runtime --locked --offline
 	python3 -B -m unittest discover -s network/tools -p 'test_*.py'
 
-.PHONY: all install clean check FORCE
+.PHONY: all install install-built clean check FORCE
