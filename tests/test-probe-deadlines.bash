@@ -116,6 +116,14 @@ fi
   status=0
   ssh_poll_until_ready probe "${client_key}" 2222 virtdev-probe 5 || status=$?
   [[ "${status}" == 2 && "${VIRTDEV_SSH_POLL_STATE}" == nonterminal ]]
+
+  printf 'active\ndeactivating\n' > "${SYSTEMCTL_ACTIVE_SEQUENCE_FILE}"
+  status=0
+  VIRTDEV_SSH_KEY="${client_key}" VIRTDEV_WAIT_TIMEOUT=5 \
+    "${repository}/bin/virtdev-wait" probe 2>"${test_tmp}/transition" || status=$?
+  [[ "${status}" == 6 ]]
+  grep -Fq 'virtdev status -- probe' "${test_tmp}/transition"
+  [[ "$(< "${test_tmp}/transition")" != *'exited'* ]]
 )
 
 # A slow final owner lookup is a timeout even after a successful SSH probe.

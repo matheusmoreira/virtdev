@@ -6,8 +6,9 @@
 # The public API manages per-project host identities and guest contract markers,
 # validates keys/config/options, encodes remote argv, builds
 # interactive/batch/poll argv and rsync wrappers, and polls readiness (0 ready,
-# 1 timeout, 2 unit exited). Options that take values must be self-contained
-# tokens. The rsync adapter is installed with the other private tools.
+# 1 timeout, 2 service not active, 3 manager, launch or endpoint unconfirmed).
+# Options that take values must be self-contained tokens.
+# The rsync adapter is installed with the other private tools.
 #
 # Exits: 77 missing key; 78 unsafe key mode; 103 bad host identity;
 # 104 incompatible guest contract; 105 forbidden SSH config directive.
