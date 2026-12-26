@@ -48,6 +48,17 @@ run_upload() {
 
 printf 'payload\n' > "${test_tmp}/source with spaces"
 argv_file="${test_tmp}/rsync.argv"
+# A local preflight failure must reach the caller before rsync can write.
+for part in guest-contract ssh-host/known_hosts; do
+  required="${virtdev_home}/projects/probe/${part}"
+  mv "${required}" "${test_tmp}/saved"
+  expected=103
+  if [[ "${part}" == guest-contract ]]; then expected=104; fi
+  status=0
+  run_upload RSYNC_ARGV_FILE="${argv_file}" >"${test_tmp}/refused" 2>&1 || status=$?
+  [[ "${status}" == "${expected}" && ! -e "${argv_file}" ]]
+  mv "${test_tmp}/saved" "${required}"
+done
 run_upload RSYNC_ARGV_FILE="${argv_file}" \
   > "${test_tmp}/success.output" 2>&1
 mapfile -d '' -t rsync_argv < "${argv_file}"

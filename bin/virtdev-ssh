@@ -144,8 +144,7 @@ port=""
 port_require_live port "${project}"
 instance="${_VIRTDEV_CONNECT_LAUNCH:?}"
 
-ssh_key_validate "${VIRTDEV_SSH_KEY}"
-ssh_host_identity_require "${project}"
+ssh_require_identity "${project}" "${VIRTDEV_SSH_KEY}"
 
 # --- Trigger and SSH config assembly ---
 

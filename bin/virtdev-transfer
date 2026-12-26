@@ -143,8 +143,6 @@ project_require "${project}"
 port=""
 port_require_live port "${project}"
 
-ssh_key_validate "${VIRTDEV_SSH_KEY}"
-
 src_is_remote=0
 dest_is_remote=0
 
@@ -189,6 +187,8 @@ transfer_publication_run() {
 }
 
 if (( dest_is_remote )); then
+  ssh_require_identity "${project}" "${VIRTDEV_SSH_KEY}" "${transfer_deadline}" \
+    || error 12 <<<'Upload deadline expired while checking SSH identity.'
   command -v rsync >/dev/null || error 8 <<<'Uploads require rsync.'
   printf >&2 'Copying to %s...\n' "${project}"
   upload_diagnostic_directory="$(mktemp -d \
