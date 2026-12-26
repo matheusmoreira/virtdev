@@ -120,8 +120,6 @@ slice="$(network_slice_for "${zone}")"
 
 lock_acquire
 lock_machine "${project}"
-project_require_ordinary "${project}"
-ssh_guest_contract_require "${project}"
 
 if [[ ! -f "${OVMF_CODE}" ]]; then
   error 5 <<<"Firmware not found: '${OVMF_CODE}'"

@@ -14,7 +14,9 @@ printf '#!/usr/bin/env bash\n: > "${SYSTEMD_RUN_MARKER:?}"\n' \
 chmod 0755 "${fixture_bin}/systemd-run"
 
 virtdev_home="${test_tmp}/virtdev"
-mkdir -p "${virtdev_home}/projects/current"
+mkdir "${virtdev_home}"
+"${repository}/libexec/virtdev/virtdev-store" "${virtdev_home}" admit current
+mkdir "${virtdev_home}/projects/current"
 output="${test_tmp}/output"
 status=0
 SYSTEMD_RUN_MARKER="${test_tmp}/systemd-run.called" \

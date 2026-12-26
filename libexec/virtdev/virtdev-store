@@ -26,6 +26,11 @@ RUNTIME = set("""monitor.sock console.sock network.sock qmp.sock passt.sock port
     network.owner network.stopped network.stopped.tmp""".split())
 
 
+def fail(code, message):
+    print(f"virtdev storage: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
@@ -145,13 +150,14 @@ def disk_size(path, backing=None, *, check=True):
 
 def vm(folder, name, *, check=True):
     directory(folder)
-    require(small(folder / "guest-contract") == CONTRACT, f"Incompatible guest: {folder}")
+    marker = folder / "guest-contract"
+    if not obj(marker) or small(marker) != CONTRACT:
+        fail(104, f"Missing or incompatible guest contract: {marker}. Migrate the guest first.")
     require(regular(folder / "nvram").st_size > 0, f"Empty NVRAM: {folder}")
     try:
         key_state(folder, name)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
-        print(f"Invalid SSH server identity for {name}: {error}", file=sys.stderr)
-        raise SystemExit(103) from error
+        fail(103, f"Invalid SSH server identity for {name}: {error}")
     sizes = {}
     for disk in DISKS:
         sizes[disk] = disk_size(folder / disk, check=check)
@@ -302,8 +308,10 @@ def check_layout(folder, *, archive=False, discard=False):
 
 def check_project(target, *, discard=False):
     pending(target)
-    if obj(target):
-        check_layout(target, discard=discard)
+    entry = obj(target)
+    if not entry or not stat.S_ISDIR(entry.st_mode):
+        fail(3, f"Project not found: {target.name}")
+    check_layout(target, discard=discard)
 
 
 def clone(src, target):
@@ -456,9 +464,9 @@ def materialize(history, date, target, *, flatten=False, replace=False):
     directory(history / date[:10])
     pending(target)
     exists = obj(target) is not None
-    if not flatten:
+    if not flatten and exists:
         check_project(target, discard=True)
-        require(not exists or replace, f"VM already exists: {target}. Use --replace to discard it.")
+        require(replace, f"VM already exists: {target}. Use --replace to discard it.")
     point = chain(history, date)[0]
     if flatten and not point["parent"]:
         print(f"{date} is already full", file=sys.stderr)

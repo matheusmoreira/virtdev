@@ -263,6 +263,14 @@ class Store(unittest.TestCase):
         run("cc", "-shared", "-fPIC", "-o", library, ROOT / f"tests/support/publish-{source}.c")
         return str(library)
 
+    def test_start_reconciles_absent_vm(self):
+        self.call("destroy", "demo", failure="Publication uncertain", LD_PRELOAD=self.fault("sync-fail"))
+        firmware = self.home.parent / "code.fd"
+        firmware.touch()
+        self.cli("start", "demo", ok=False, OVMF_CODE=str(firmware))
+        self.assertFalse((self.vm.parent / ".demo.pending").exists())
+        self.assertFalse((self.vm.parent / ".demo.stage").exists())
+
     def test_interrupted_destroy(self):
         date = self.capture()
         self.call("destroy", "demo", failure="Publication uncertain", LD_PRELOAD=self.fault("sync-fail"))
